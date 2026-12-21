@@ -12,6 +12,15 @@ async function run(binary) {
   const f = await fixture(binary, { persistent: true });
   let m;
   try {
+    const method = f.bridge.method.bind(f.bridge);
+    f.bridge.method = async (name, args) => {
+      const res = await method(name, args);
+      if (name === "poll_bulk" || name === "poll") {
+        res.capture_transport = "native_read_string";
+        res.native_reads = 3;
+      }
+      return res;
+    };
     m = await new MCP(binary, f.env).start();
     const ids = (await m.tool("connector_list")).securecrt.map((x) => x.id),
       opened = [];
@@ -104,6 +113,23 @@ async function run(binary) {
     assert.equal(f.bridge.sent.length, before + 2);
     const metrics = await m.tool("connector_metrics");
     assert(metrics.persistent);
+    const desktop = metrics.backends.securecrt,
+      totals = desktop.capture_transports.native_read_string;
+    assert.equal(desktop.commands, 24 + opened.length);
+    assert.equal(desktop.commands, f.bridge.sent.length);
+    assert.equal(metrics.commands, desktop.commands);
+    assert.equal(desktop.poll_calls * 3, metrics.native_read_count);
+    assert(metrics.native_read_count > 0);
+    assert.equal(desktop.bridge.pool_lanes, 4);
+    assert.equal(totals.commands, desktop.commands);
+    for (const dist of [totals.elapsed_us, totals.first_output_us]) {
+      assert.equal(dist.count, desktop.commands);
+      assert(dist.p50 > 0 && dist.p95 >= dist.p50);
+    }
+    assert.equal(totals.timed_out, 0);
+    assert.equal(totals.truncated, 0);
+    assert(!JSON.stringify(metrics).includes("printf"));
+    for (const handle of opened) assert(!JSON.stringify(metrics).includes(handle));
     const sorted = [...times].sort((a, b) => a - b),
       report = {
         label: "persistent",
