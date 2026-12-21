@@ -16,8 +16,20 @@ impl std::error::Error for BridgeFault {}
 
 pub fn code(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("stale_screen") {
+    if lower.contains("attachment_required") {
+        "attachment_required"
+    } else if lower.contains("unknown/expired operation_id") {
+        "operation_not_found"
+    } else if lower.contains("ambiguous operation_id") {
+        "operation_ambiguous"
+    } else if lower.contains("stale_screen") {
         "stale_screen"
+    } else if lower.contains("stale_attachment") {
+        "stale_attachment"
+    } else if lower.contains("ownership_conflict") {
+        "ownership_conflict"
+    } else if lower.contains("unstable_screen") {
+        "unstable_screen"
     } else if lower.contains("stale_session") {
         "stale_session"
     } else if lower.contains("context_changed") {
@@ -39,8 +51,11 @@ pub fn code(message: &str) -> &'static str {
     } else if lower.contains("expired command")
         || lower.contains("output expired")
         || lower.contains("unknown command_id")
+        || lower.contains("unknown connector command_id")
     {
         "command_not_found"
+    } else if lower.contains("unknown batch_id") {
+        "batch_not_found"
     } else if lower.contains("invalid")
         || lower.contains("requires")
         || lower.contains("must be")
@@ -58,11 +73,26 @@ pub fn code(message: &str) -> &'static str {
 
 pub fn action(error_code: &str) -> &'static str {
     match error_code {
+        "attachment_required" => {
+            "Verify the desktop target from connector_list, pass its target to connector_open, then use the returned session_id. No input was sent."
+        }
+        "operation_not_found" | "operation_ambiguous" => {
+            "Check the original MCP process and backend or use command_id. A missing receipt is not evidence of non-execution. Never resubmit automatically."
+        }
         "stale_screen" => {
             "Read the screen again; inspect changes before a new intended request. No automatic retry occurred."
         }
         "stale_session" => {
             "List sessions again and explicitly select the intended target; never substitute a tab index."
+        }
+        "stale_attachment" => {
+            "Open a fresh attachment to the verified target. Old results remain unknown; never replay them."
+        }
+        "ownership_conflict" => {
+            "Inspect the owning client; do not take over its attachment or capture."
+        }
+        "unstable_screen" => {
+            "Wait for rendering to settle, then inspect a fresh screen frame; no input was sent."
         }
         "context_changed" => {
             "Inspect the original terminal and wait for the original idle prompt. A new intended request may revalidate the same attachment after redraw; changed prompts require explicit inspection/re-attachment. Never automatically replay or acknowledge unresolved work."
@@ -71,7 +101,7 @@ pub fn action(error_code: &str) -> &'static str {
             "Inspect the original terminal. Confirm an idle shell and target, then supply expected_prompt for a nonstandard prompt. Do not type into password prompts or REPLs."
         }
         "busy_unresolved" => {
-            "Inspect bridge_status and the current command. If running, wait or explicitly interrupt. Only after confirming idle may the operator acknowledge_idle. Never auto-acknowledge."
+            "Use connector_get_status and inspect connector_read_screen on the original tab. A late marker does not confirm idle. Only after confirming idle may the operator use connector_acknowledge. Never auto-acknowledge or replay."
         }
         "operation_conflict" => {
             "Retrieve the original operation; use a different operation_id only for a genuinely new intended command."
@@ -85,8 +115,8 @@ pub fn action(error_code: &str) -> &'static str {
         "bridge_incompatible" => {
             "Run upgrade, stop the old SecureCRT script, start the installed adapter, and run doctor."
         }
-        "command_not_found" => {
-            "The job is not retained in this MCP process. Inspect the original terminal; absence is NOT evidence of non-execution."
+        "command_not_found" | "batch_not_found" => {
+            "Check the original process and terminal. An absent receipt cannot establish non-execution. Never resubmit automatically."
         }
         "invalid_parameters" => {
             "Correct parameters using the tool schema; nothing is replayed automatically."
@@ -99,10 +129,20 @@ pub fn action(error_code: &str) -> &'static str {
 
 pub fn details(error: &anyhow::Error) -> Value {
     let message = format!("{error:#}");
-    let sent = error
-        .downcast_ref::<BridgeFault>()
-        .map_or(Some(false), |e| e.sent);
     let error_code = code(&message);
+    // Receipt lookups may run after eviction or a process restart. A failed
+    // lookup can never prove the original command or batch was unsent.
+    let sent = match error.downcast_ref::<BridgeFault>() {
+        Some(fault) => fault.sent,
+        None if matches!(
+            error_code,
+            "command_not_found" | "batch_not_found" | "operation_not_found" | "operation_ambiguous"
+        ) =>
+        {
+            None
+        }
+        None => Some(false),
+    };
     json!({"state": if sent == Some(false) { "rejected" } else { "unknown" },
         "sent": sent, "error_code": error_code, "message": message,
         "action": action(error_code), "automatic_retry": false,

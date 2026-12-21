@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 mod convenience;
+mod native_log;
 mod persistent;
 use crate::digest::sha256_hex;
 use serde::Serialize;
@@ -55,16 +56,33 @@ struct Job {
     created: Instant,
     first_output_us: Option<u64>,
     poll_calls: u64,
+    native_reads: u64,
     audit_dispatch_us: u64,
     exit_code: Option<i32>,
     reason: String,
     truncated: bool,
     incomplete: bool,
+    begin_marker_observed: bool,
+    end_marker_observed: bool,
+    // Only used to compare exact lines in explicitly inspected stable frames.
+    // Never serialize this nonce or retain any screen text with the receipt.
+    completion_marker: Option<String>,
+    late_exit: Option<u8>,
+    capture_transport: Option<String>,
     audit_warning: Option<String>,
     finished: Option<Instant>,
     stop: Arc<AtomicBool>,
 }
 impl Job {
+    fn late_completion(&self) -> Option<Value> {
+        self.late_exit.map(|code| {
+            json!({
+                "command_id": self.id, "exit_code": code, "source": "inspected_posix_marker",
+                "capture_may_be_incomplete": true, "remote_termination_confirmed": false
+            })
+        })
+    }
+
     fn snapshot(&self) -> Value {
         json!({"command_id": self.id, "operation_id": self.operation_id, "session": self.session, "state": self.state,
             "sent": self.sent, "requires_idle_ack": self.requires_idle_ack,
@@ -76,6 +94,13 @@ impl Job {
             "automatic_retry": false,
             "exit_code": self.exit_code, "reason": self.reason, "truncated": self.truncated,
             "capture_may_be_incomplete": self.incomplete, "retained_bytes": self.output.len(),
+            "late_completion": self.late_completion(),
+            "begin_marker_observed": self.begin_marker_observed, "end_marker_observed": self.end_marker_observed,
+            "capture_transport": self.capture_transport, "native_read_count": self.native_reads,
+            "exit_code_source": if self.exit_code.is_some() { "posix_marker" } else { "unverified" },
+            "execution_state": if self.end_marker_observed { "completed" } else if self.sent == Some(false) { "not_sent" } else if self.state.active() { "awaiting_completion" } else { "unknown" },
+            "capture_state": if self.state.active() { "collecting" } else if self.sent == Some(false) { "not_started" } else if self.incomplete { "may_be_incomplete" } else { "complete" },
+            "dropped_retention_bytes": self.output_bytes.saturating_sub(self.output.len()),
             "observed_output_bytes": self.output_bytes, "audit_warning": self.audit_warning,
             "remote_termination_confirmed": false, "stream": self.stream, "output_start": self.output_start,
             "timing": {"elapsed_us": self.finished.unwrap_or_else(Instant::now).duration_since(self.created).as_micros() as u64,
@@ -144,7 +169,7 @@ impl Engine {
     ) -> Self {
         Self {
             bridge,
-            connectors: ConnectorManager::new(),
+            connectors: ConnectorManager::new(policy.clone(), audit.clone()),
             audit,
             policy,
             config,
@@ -266,11 +291,17 @@ impl Engine {
                     created: Instant::now(),
                     first_output_us: None,
                     poll_calls: 0,
+                    native_reads: 0,
                     audit_dispatch_us: 0,
                     exit_code: None,
                     reason: "dispatch pending".into(),
                     truncated: false,
                     incomplete: false,
+                    begin_marker_observed: false,
+                    end_marker_observed: false,
+                    completion_marker: None,
+                    late_exit: None,
+                    capture_transport: None,
                     audit_warning: None,
                     finished: None,
                     stop: stop.clone(),
@@ -326,6 +357,12 @@ impl Engine {
             json!({"session":p.session,"screen_token":p.screen_token,"expected_prompt":p.expected_prompt,
                 "text":text,"capture_id":id,"runtime_ms":timeout})
         };
+        if p.prefer_native_log == Some(true)
+            && p.mode == CaptureMode::Posix
+            && self.bridge.supports_native_log().await.unwrap_or(false)
+        {
+            request["prefer_native_log"] = json!(true);
+        }
         if fast {
             request["completion_marker"] = if p.mode == CaptureMode::Posix {
                 json!(&end)
@@ -335,6 +372,9 @@ impl Engine {
         }
         if let Some(job) = self.inner.lock().await.jobs.get_mut(&id) {
             job.sent = None;
+            if p.mode == CaptureMode::Posix {
+                job.completion_marker = Some(end.clone());
+            }
         }
         let begin_result = self
             .bridge
@@ -416,6 +456,7 @@ impl Engine {
         let mut parser = MarkerParser::new(begin, end);
         let mut prompt_tail = String::new();
         let mut prompt_progress = false;
+        let mut log_reader: Option<native_log::Reader> = None;
         let (mut state, mut code, mut reason) = loop {
             if stop.load(Ordering::SeqCst) {
                 break (
@@ -437,7 +478,7 @@ impl Engine {
             }
             let response = match self
                 .bridge
-                .call(if fast { "poll_bulk" } else { "poll" }, request)
+                .call_capture(&p.session, if fast { "poll_bulk" } else { "poll" }, request)
                 .await
             {
                 Ok(value) => value,
@@ -449,25 +490,75 @@ impl Engine {
                     );
                 }
             };
-            let chunk = response["text"].as_str().unwrap_or("");
-            let (output, exit) = if p.mode == CaptureMode::Posix {
-                parser.feed(chunk)
+            let chunk = if let Some(path) = response["capture_log_file"].as_str() {
+                let read = async {
+                    ensure!(
+                        p.prefer_native_log == Some(true) && p.mode == CaptureMode::Posix,
+                        "unsolicited native log transport"
+                    );
+                    if log_reader.is_none() {
+                        let owned = self.bridge.capture_log_path(&p.session, &id, path).await?;
+                        log_reader = Some(native_log::Reader::new(owned).with_session_encoding(
+                            response["capture_transport"] == "native_session_log",
+                        ));
+                    }
+                    log_reader
+                        .as_mut()
+                        .expect("created above")
+                        .next_batch(response["native_log_stopped"].as_bool() == Some(true))
+                        .await
+                }
+                .await;
+                match read {
+                    Ok(text) => text,
+                    Err(error) => {
+                        break (
+                            State::Unknown,
+                            None,
+                            format!("native log capture lost: {error}; no replay"),
+                        );
+                    }
+                }
             } else {
-                (chunk.to_owned(), None)
+                response["text"].as_str().unwrap_or("").to_owned()
+            };
+            let (output, exit) = if p.mode == CaptureMode::Posix {
+                parser.feed(&chunk)
+            } else {
+                (chunk.clone(), None)
             };
             if let Some(job) = self.inner.lock().await.jobs.get_mut(&id) {
                 job.poll_calls += 1;
+                job.native_reads = job
+                    .native_reads
+                    .saturating_add(response["native_reads"].as_u64().unwrap_or_default());
                 job.append(&output, self.config.bridge.max_output_bytes);
                 job.incomplete |= response["capture_may_be_incomplete"]
                     .as_bool()
                     .unwrap_or(true);
+                job.incomplete |= log_reader.as_ref().is_some_and(|reader| reader.incomplete);
+                job.begin_marker_observed = parser.started;
+                job.end_marker_observed = parser.done;
+                if let Some(transport) = response["capture_transport"].as_str() {
+                    job.capture_transport = Some(transport.to_owned());
+                }
             }
             self.changed.notify_waiters();
+            // A fully parsed owned marker remains completion evidence even if
+            // the poll crossed its capture deadline. Retention loss is separate.
+            if let Some(exit) = exit {
+                break (
+                    State::Completed,
+                    Some(exit),
+                    "POSIX end marker observed".to_owned(),
+                );
+            }
             if response["overflow"].as_bool() == Some(true) || parser.overflow {
                 break (
                     State::Unknown,
                     None,
-                    "native chunk/line exceeded capture bound; output incomplete".to_owned(),
+                    "native capture overflow or output anchor changed; output incomplete"
+                        .to_owned(),
                 );
             }
             if response["expired"].as_bool() == Some(true) {
@@ -477,16 +568,9 @@ impl Engine {
                     "native capture deadline exceeded".to_owned(),
                 );
             }
-            if let Some(exit) = exit {
-                break (
-                    State::Completed,
-                    Some(exit),
-                    "POSIX end marker observed".to_owned(),
-                );
-            }
             if p.mode == CaptureMode::Prompt {
                 prompt_progress |= !chunk.is_empty();
-                prompt_tail.push_str(chunk);
+                prompt_tail.push_str(&chunk);
                 let wait_for = p.wait_for.as_deref().unwrap_or("");
                 // The old idle prompt may remain visible before native redraw.
                 // A screen-only match cannot complete a command until capture
@@ -532,23 +616,68 @@ impl Engine {
             state = State::Cancelled;
             code = None;
         }
+        let mut end_request = json!({"capture_id":id,"confirmed_complete":state==State::Completed});
+        if log_reader.is_some() {
+            end_request["capture_log_reader"] = json!(true);
+        }
+        let released = self
+            .bridge
+            .call_capture(&p.session, "end", end_request)
+            .await;
+        let release_ok = released.as_ref().is_ok_and(|r| {
+            r["unresolved"].as_bool() == Some(false)
+                && r["restore_errors"].as_array().is_none_or(Vec::is_empty)
+        });
+        if let Some(reader) = &mut log_reader {
+            if released
+                .as_ref()
+                .is_ok_and(|r| r["released"] == true && r["native_log_stopped"] == true)
+            {
+                let drained = async {
+                    loop {
+                        let text = reader.next(true).await?;
+                        if text.is_empty() {
+                            break;
+                        }
+                        let (output, exit) = parser.feed(&text);
+                        if let Some(job) = self.inner.lock().await.jobs.get_mut(&id) {
+                            job.append(&output, self.config.bridge.max_output_bytes);
+                        }
+                        if let Some(exit) = exit {
+                            if state == State::TimedOut {
+                                state = State::Completed;
+                                code = Some(exit);
+                                reason =
+                                    "POSIX end marker observed in final native log flush".into();
+                            }
+                        }
+                    }
+                    let tail = reader.finish();
+                    let (output, _) = parser.feed(&tail);
+                    if let Some(job) = self.inner.lock().await.jobs.get_mut(&id) {
+                        job.append(&output, self.config.bridge.max_output_bytes);
+                        job.begin_marker_observed = parser.started;
+                        job.end_marker_observed = parser.done;
+                        job.incomplete |= reader.incomplete;
+                    }
+                    reader.cleanup().await
+                }
+                .await;
+                if let Err(error) = drained {
+                    if let Some(job) = self.inner.lock().await.jobs.get_mut(&id) {
+                        job.incomplete = true;
+                        job.audit_warning =
+                            Some(format!("native log final drain/cleanup failed: {error}"));
+                    }
+                }
+            }
+        }
         if p.mode == CaptureMode::Posix && state != State::Completed {
             let partial = parser.drain_partial();
             if let Some(job) = self.inner.lock().await.jobs.get_mut(&id) {
                 job.append(&partial, self.config.bridge.max_output_bytes);
             }
         }
-        let released = self
-            .bridge
-            .call(
-                "end",
-                json!({"capture_id": id, "confirmed_complete": state == State::Completed}),
-            )
-            .await;
-        let release_ok = released.as_ref().is_ok_and(|r| {
-            r["unresolved"].as_bool() == Some(false)
-                && r["restore_errors"].as_array().is_none_or(Vec::is_empty)
-        });
         if !release_ok && state == State::Completed {
             reason.push_str("; adapter cleanup requires inspection");
         }
@@ -592,6 +721,7 @@ impl Engine {
                 return;
             }
             job.state = state;
+            job.incomplete |= job.sent != Some(false) && state != State::Completed;
             job.requires_idle_ack = !release;
             job.exit_code = code;
             job.reason = reason.into();
@@ -610,6 +740,54 @@ impl Engine {
         {
             if let Some(job) = self.inner.lock().await.jobs.get_mut(id) {
                 job.audit_warning = Some(error.to_string());
+            }
+        }
+    }
+
+    pub async fn operation_command(&self, operation: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .operations
+            .get(operation)
+            .map(|(id, _)| id.clone())
+    }
+
+    /// A late marker is secondary evidence, not an idle acknowledgement.
+    /// Only use an explicit screen inspection of the same unresolved job.
+    pub(super) async fn inspect_completion(&self, session: &str, screen: &mut Value) {
+        let Some(id) = screen["unresolved"]["capture_id"].as_str() else {
+            return;
+        };
+        if screen["session"] != session || !screen["active_capture"].is_null() {
+            return;
+        }
+        let mut registry = self.inner.lock().await;
+        if registry.busy.get(session).map(String::as_str) != Some(id) {
+            return;
+        }
+        let Some(job) = registry.jobs.get_mut(id) else {
+            return;
+        };
+        if job.state.active()
+            || !job.requires_idle_ack
+            || job.end_marker_observed
+            || job.session != session
+            || job.sent == Some(false)
+        {
+            return;
+        }
+        if let (Some(marker), Some(text)) = (&job.completion_marker, screen["text"].as_str()) {
+            // Ignore a partial last row, echoed command text and ambiguous duplicate lines.
+            let mut matches = text.split_inclusive('\n').filter_map(|row| {
+                marker_code(
+                    row.strip_suffix('\n')?.trim_end_matches(['\r', ' ']),
+                    marker,
+                )
+            });
+            if let (Some(code), None) = (matches.next(), matches.next()) {
+                job.late_exit.get_or_insert(code);
+                screen["late_completion"] = json!(job.late_completion());
             }
         }
     }
@@ -752,6 +930,14 @@ pub fn envelope(command: &str, begin: &str, end: &str) -> String {
     format!("printf '\\n%s\\n' '{begin}'; eval '{quoted}'; printf '\\n{end} %s\\n' \"$?\"")
 }
 
+fn marker_code(line: &str, marker: &str) -> Option<u8> {
+    let code = line.strip_prefix(marker)?.strip_prefix(' ')?;
+    if code.is_empty() || code.len() > 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
+}
+
 pub struct MarkerParser {
     begin: String,
     end: String,
@@ -786,9 +972,12 @@ impl MarkerParser {
         }
         self.pending.push_str(chunk);
         let mut output = String::new();
-        while let Some(index) = self.pending.find('\n') {
-            let line = self.pending[..index].trim_end_matches('\r').to_owned();
-            self.pending.drain(..=index);
+        // Scan each chunk once. Draining the front for each terminal line
+        // repeatedly copied the remainder of a large capture.
+        let mut consumed = 0;
+        while let Some(index) = self.pending[consumed..].find('\n') {
+            let line = self.pending[consumed..consumed + index].trim_end_matches('\r');
+            consumed += index + 1;
             if !self.started {
                 if !self.mid_line && line == self.begin {
                     self.started = true;
@@ -797,20 +986,17 @@ impl MarkerParser {
                 continue;
             }
             if !self.mid_line {
-                if let Some(status) = line.strip_prefix(&(self.end.clone() + " ")) {
-                    if let Ok(code) = status.parse::<i32>() {
-                        if (0..=255).contains(&code) {
-                            self.done = true;
-                            self.pending.clear();
-                            return (output, Some(code));
-                        }
-                    }
+                if let Some(code) = marker_code(line, &self.end) {
+                    self.done = true;
+                    self.pending.clear();
+                    return (output, Some(i32::from(code)));
                 }
             }
-            output.push_str(&line);
+            output.push_str(line);
             output.push('\n');
             self.mid_line = false;
         }
+        self.pending.drain(..consumed);
         // Keep only a small candidate header. Non-marker long lines flow immediately.
         if self.pending.len() > self.begin.len().max(self.end.len()) + 32 {
             let n = self.pending.len() - usize::from(self.pending.ends_with('\r'));

@@ -23,6 +23,13 @@ explicit session:
 }
 ```
 
+Desktop list entries expose `target`, `handle_kind=discovery` and `requires_open=true`.
+The legacy list fields `id` and `session_id` are discovery aliases. Pass `target`
+to `connector_open` and execute with its returned `session_id`, marked
+`handle_kind=attachment`. Passing a raw discovery ID directly to execution or
+batch is a pre-send `attachment_required` error. Inspect the bound target
+before sending. A tab number never serves as identity.
+
 The Xshell backend discovers `.xsh` names below each current session's folder,
 then probes those names with `SelectTabName`. Every Xshell process registers an
 isolated file-IPC instance; Rust aggregates live instances and routes
@@ -35,6 +42,33 @@ backends return an attachment-backed `session_id` and support
 `connector_close`. Neither backend is a native PTY. The unified list result
 exposes discovery as `xshell_enumeration` and reports probe counts and
 per-name errors in `xshell_discovery`.
+
+Updated Windows bridges additionally advertise `restore_prompt` and support
+`connector_restore_prompt` with explicit idle confirmation, a fresh screen
+token and the original prompt. Only a completed owned capture and a blank
+column-1 line permit one Enter. Unknown/active work, changed identity/width,
+typed input and other owners reject. Mac/older bridges reject without input.
+`connector_read_screen` accepts `context_only`, `tail_lines` and `max_bytes`;
+omitting returned text never weakens the full-frame token check. Successful
+tool replies include `structuredContent` as well as compatible text JSON.
+
+## Receipts and recovery
+
+`connector_get_status` accepts one of `session_id`, `command_id` or a
+single-command `operation_id`. Only the last form accepts `backend` to disambiguate
+matching receipts across backends. A lookup is local to the original process and
+survives attachment release while the receipt is retained. It never dispatches
+the command. Missing, expired or ambiguous receipts leave delivery unknown.
+For a desktop batch, use `connector_get_batch_status` with its original `batch_id`.
+
+A bounded screen tail excludes unused rows below the cursor while preserving
+nonblank suffixes. Recovery still uses the full native frame. A read of the
+original unresolved session can record `late_completion` if its inactive,
+still-interlocked POSIX job matches exactly one complete nonce-specific exit
+line. A mismatch, partial line or duplicate supplies no new evidence. The
+reported code is separate from `exit_code`, with `capture_may_be_incomplete=true`
+and `remote_termination_confirmed=false`. There is no automatic idle confirmation,
+retry, interruption or historical result rewrite. See [the operator procedure](agent-usage.en.md).
 
 ## OpenSSH command session
 
@@ -87,11 +121,24 @@ or silently fall back to another backend. Select the backend explicitly.
 
 ## Limits and measurements
 
+Windows SecureCRT and Xshell POSIX execution and batches optionally accept `prefer_native_log=true`
+and return `capture_transport`. This uses a private temporary native log of the
+same authenticated session, including command echo on disk; never opt in for
+secrets. It preserves existing user logging, falls back only before send after
+complete rollback, and retains original completion/no-replay checks. Other
+platforms/modes retain their existing path. SecureCRT uses raw UTF-8; Xshell inherits
+its configured log format and supports BOM-tagged UTF-16. See [capture usage](agent-usage.en.md).
+
 Command output is retained up to the configured bounded cache and returned in
 pages of at most 64KiB. PTY streams retain a bounded rolling tail and report a
-cursor gap when a slow reader falls behind. `connector_metrics` reports active
-sessions, completed/unknown counts, retained bytes and native read counts.
-Each completed or unknown command also exposes `timing.queue_wait_us`,
+cursor gap when a slow reader falls behind. `connector_metrics` now returns
+`backend=all` with combined totals. Existing consumers needing only OpenSSH
+must select `backends.openssh`. Desktop `sessions` count local attachment
+handles, which may outlive a native lease. Counts cover retained commands and
+exclude evicted output. Metrics never probe a terminal or export command text,
+output, handles or target labels. See [measurement details](performance.md).
+
+Each completed or unknown OpenSSH command also exposes `timing.queue_wait_us`,
 `timing.first_byte_us`, `timing.completion_us`, `timing.native_read_count`,
 `timing.output_bytes` and `timing.throughput_bps`. Use the benchmark harness to compare
 OpenSSH connector latency and throughput with a direct `ssh` command on the
