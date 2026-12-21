@@ -1,6 +1,13 @@
-> 当前安装与平台入口见[一键安装](docs/installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `securecrt_bridge.py` 原生层，工具均为 JS/Rust。
+> 当前安装与平台入口见[一键安装](docs/installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `mcp-securecrt.py` 原生层，工具均为 JS/Rust。
 
 # Changelog
+
+## [0.6.0] - 2026-12-21
+
+- Standardize the native script names on mcp-securecrt.js, mcp-xshell.js and mcp-securecrt.py. Do not install aliases. Retire only byte-identical known old files during setup.
+- Add Windows application discovery, verified single-process launch, Start Menu shortcuts, runtime status and an explicit stable-release updater.
+- Serialize repeated installation and native initialization, skip identical files, preserve the previous binary, and restore managed files after a failed setup.
+- Guard Xshell and SecureCRT startup by host identity. Verify cached program bytes before using them.
 
 ## [0.5.8] - 2026-12-21
 

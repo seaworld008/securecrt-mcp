@@ -1,4 +1,4 @@
-> 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `securecrt_bridge.py` 原生层，工具均为 JS/Rust。
+> 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `mcp-securecrt.py` 原生层，工具均为 JS/Rust。
 
 # Connector architecture
 
@@ -109,11 +109,11 @@ SecureCRT reuses the logged-in tab through the protocol-2 in-process bridge. It
 has screen context, per-session captures, attachments, interruption and idle
 acknowledgement, but no native PTY.
 
-Xshell and Windows SecureCRT share `bridge/windows_bridge.js`. Generated self-contained `securecrt-mcp-xshell.js` / `securecrt-mcp-securecrt.js` entries embed the matching Rust binary. The system JScript host exposes native COM APIs; Python bindings, pywin32 and interpreter registration are removed. [Install](installation.md) deploys fixed entries and additive Codex configuration without changing PATH.
+Xshell and Windows SecureCRT share `bridge/windows_bridge.js`. Generated self-contained `mcp-xshell.js` / `mcp-securecrt.js` entries embed the matching Rust binary. The system JScript host exposes native COM APIs; Python bindings, pywin32 and interpreter registration are removed. [Install](installation.md) deploys fixed entries and additive Codex configuration without changing PATH.
 
 Each native Windows process owns an authenticated private file-IPC registry. Rust routes attachments to their original live instance and does not substitute another instance after timeout, publication gaps or ambiguous responses. Xshell enumerates names through native APIs and `.xsh` filename indexing; unsaved/unlisted tabs are not silently claimed. Source identity and observed send/read interfaces are reported separately.
 
-Mac retains only `bridge/securecrt_bridge.py` for the vendor-supported native SDK. It uses loopback TCP, retained Tab references, bounded ReadString primitives and input freshness checks. Completed POSIX captures drain the original prompt from the pre-display buffer before restoring capture settings. Get2 can advance rendering: cursor metadata is sampled after the line, full-screen tokens require consistent frames, and initial attachment waits through native yields for a stable prompt boundary. A changed prompt or operator input is refused with no send; no broad retry or guessed idle acknowledgement is introduced.
+Mac retains only `bridge/mcp-securecrt.py` for the vendor-supported native SDK. It uses loopback TCP, retained Tab references, bounded ReadString primitives and input freshness checks. Completed POSIX captures drain the original prompt from the pre-display buffer before restoring capture settings. Get2 can advance rendering: cursor metadata is sampled after the line, full-screen tokens require consistent frames, and initial attachment waits through native yields for a stable prompt boundary. A changed prompt or operator input is refused with no send; no broad retry or guessed idle acknowledgement is introduced.
 
 System OpenSSH uses ssh_config, Agent, ProxyJump and known_hosts. It provides persistent exec and native PTY/resize/raw input. No backend fallback or disabled host-key validation is added.
 

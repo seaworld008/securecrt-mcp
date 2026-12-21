@@ -2,7 +2,7 @@
 use crate::config::{BridgeConfig, BridgeSecret, MAX_FRAME, PROTOCOL};
 use crate::fault::BridgeFault;
 use anyhow::{Context, Result, ensure};
-use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -41,6 +41,54 @@ async fn read_ipc(path: &Path, budget: Duration) -> std::io::Result<Vec<u8>> {
     }
 }
 
+async fn read_registration(dir: PathBuf, until: Instant) -> Result<Option<(String, PathBuf)>> {
+    let ready = dir.join("ready.json");
+    let mut first = true;
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        match read_ipc(&ready, remaining).await {
+            Ok(bytes) => {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    let Some(id) = value["bridge_instance"].as_str() else {
+                        return Ok(None);
+                    };
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+                    let stamp = value["last_poll_ms"]
+                        .as_u64()
+                        .or(value["started_ms"].as_u64());
+                    let valid = dir.file_name() == Some(std::ffi::OsStr::new(id))
+                        && value["protocol_version"].as_u64() == Some(PROTOCOL as u64)
+                        && stamp.is_some_and(|t| now.abs_diff(t) <= 5000);
+                    return Ok(valid.then(|| (id.to_owned(), dir)));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        if first {
+            first = false;
+            let fresh = fs::metadata(&dir)
+                .await
+                .ok()
+                .and_then(|d| d.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d <= Duration::from_secs(5));
+            if !fresh {
+                return Ok(None);
+            }
+            if let Ok(status) = fs::read(dir.join("status.json")).await {
+                if serde_json::from_slice::<Value>(&status).is_ok_and(|v| v["state"] == "stopped") {
+                    return Ok(None);
+                }
+            }
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn require_file_instance(root: &Path, instance: &str) -> Result<PathBuf> {
     ensure!(
         Uuid::parse_str(instance).is_ok(),
@@ -59,7 +107,7 @@ async fn require_file_instance(root: &Path, instance: &str) -> Result<PathBuf> {
                             && value["protocol_version"].as_u64() == Some(PROTOCOL as u64)
                             && value["last_poll_ms"]
                                 .as_u64()
-                                .is_some_and(|time| now.saturating_sub(time) <= 5000),
+                                .is_some_and(|time| now.abs_diff(time) <= 5000),
                         "bound terminal instance is offline or changed; never route to another instance"
                     );
                     return Ok(directory);
@@ -102,6 +150,7 @@ struct Counters {
     calls: AtomicU64,
     failures: AtomicU64,
     timeouts: AtomicU64,
+    probe_timeouts: AtomicU64,
     total_us: AtomicU64,
     connect_us: AtomicU64,
 }
@@ -286,6 +335,40 @@ impl BridgeClient {
 
     /// Doctor validates every process, rather than the representative ping used
     /// for fast-path negotiation. No remote input is sent by these requests.
+    #[cfg(windows)]
+    pub async fn online_native_hosts(&self) -> Result<Vec<(String, u32)>> {
+        let Transport::File { state } = self.transport.as_ref() else {
+            return Ok(vec![]);
+        };
+        let mut hosts = Vec::new();
+        for (id, _) in self.file_instances(state).await? {
+            let dir = require_file_instance(&state.root, &id).await?;
+            let frame: Value = serde_json::from_slice(
+                &read_ipc(&dir.join("ready.json"), Duration::from_millis(250)).await?,
+            )?;
+            ensure!(
+                frame["bridge_instance"] == id,
+                "bridge instance changed during discovery"
+            );
+            let pid = frame["host_pid"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or_default();
+            hosts.push((id, pid));
+        }
+        Ok(hosts)
+    }
+
+    #[cfg(windows)]
+    pub async fn probe_host(&self, id: &str) -> Result<Value> {
+        let Transport::File { state } = self.transport.as_ref() else {
+            anyhow::bail!("file IPC required")
+        };
+        let dir = require_file_instance(&state.root, id).await?;
+        self.call_file_instance("ping", &json!({}), state, id, &dir)
+            .await
+    }
+
     pub async fn runtime_reports(&self) -> Result<Vec<Value>> {
         self.runtime_reports_for(None).await
     }
@@ -336,6 +419,7 @@ impl BridgeClient {
         json!({"connections_opened":c.connects.load(Ordering::Relaxed),"connections_reused":c.reused.load(Ordering::Relaxed),
             "bridge_rpc_calls":c.calls.load(Ordering::Relaxed),"bridge_rpc_failures":c.failures.load(Ordering::Relaxed),
             "bridge_rpc_timeouts":c.timeouts.load(Ordering::Relaxed),
+            "discovery_instance_timeouts":c.probe_timeouts.load(Ordering::Relaxed),
             "bridge_rpc_total_us":c.total_us.load(Ordering::Relaxed),"connect_total_us":c.connect_us.load(Ordering::Relaxed),
             "pool_lanes":if transport == "tcp" {4} else {1},
             "lane_scope":if transport == "tcp" {"connection_pool"} else {"per_instance"},
@@ -371,7 +455,9 @@ impl BridgeClient {
         let started = Instant::now();
         self.counters.calls.fetch_add(1, Ordering::Relaxed);
         let limit = Duration::from_millis(self.config.request_timeout_ms);
-        let result = timeout(budget.map_or(limit, |b| b.min(limit)), async {
+        let limit = budget.map_or(limit, |b| b.min(limit));
+        let deadline = started + limit;
+        let result = timeout(limit, async {
             match self.transport.as_ref() {
                 Transport::Tcp { lanes } => {
                     let lane = if matches!(method, "poll" | "poll_bulk") {
@@ -383,7 +469,10 @@ impl BridgeClient {
                     };
                     self.call_tcp(method, params, lane, lanes).await
                 }
-                Transport::File { state } => self.call_file(method, &params, state, origin).await,
+                Transport::File { state } => {
+                    self.call_file(method, &params, state, origin, deadline)
+                        .await
+                }
             }
         })
         .await;
@@ -498,45 +587,40 @@ impl BridgeClient {
     }
 
     async fn file_instances(&self, state: &FileTransport) -> Result<Vec<(String, PathBuf)>> {
-        let instances = state.root.join("instances");
-        let mut result = Vec::new();
-        let mut entries = match fs::read_dir(&instances).await {
+        let mut entries = match fs::read_dir(state.root.join("instances")).await {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        let mut directories = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
-            if !entry.file_type().await?.is_dir() {
-                continue;
+            if entry.file_type().await?.is_dir() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|id| Uuid::parse_str(id).is_ok()) {
+                    directories.push(entry.path());
+                }
             }
-            let ready_path = entry.path().join("ready.json");
-            let bytes = match read_ipc(&ready_path, Duration::from_millis(250)).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let ready: Value = match serde_json::from_slice(&bytes) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            let Some(instance) = ready["bridge_instance"].as_str() else {
-                continue;
-            };
-            if ready["protocol_version"].as_u64() != Some(PROTOCOL as u64) {
-                continue;
-            }
-            let heartbeat = ready["last_poll_ms"]
-                .as_u64()
-                .or(ready["started_ms"].as_u64());
-            let Some(heartbeat) = heartbeat else { continue };
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-            if now.saturating_sub(heartbeat) > 5_000 {
-                continue;
-            }
-            result.push((instance.to_owned(), entry.path()));
         }
+        // Native FileSystemObject publishes a heartbeat via delete then rename.
+        // Give recent directories ONE shared retry window, never a delay per
+        // stopped host. No RPC (including a command) is sent by this scan.
+        let until = Instant::now() + Duration::from_millis(105);
+        let mut result: Vec<_> = stream::iter(directories)
+            .map(|path| read_registration(path, until))
+            .buffer_unordered(16)
+            .try_filter_map(|entry| async move { Ok(entry) })
+            .try_collect()
+            .await?;
         result.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(result)
+    }
+
+    pub fn securecrt_discovery_budget(&self) -> Duration {
+        match self.transport.as_ref() {
+            // A healthy Windows host can be inside one synchronous 1 s read.
+            Transport::File { .. } => Duration::from_millis(1350),
+            Transport::Tcp { .. } => Duration::from_millis(250),
+        }
     }
 
     async fn file_lane(&self, state: &FileTransport, instance: &str) -> Arc<Mutex<()>> {
@@ -555,6 +639,7 @@ impl BridgeClient {
         params: &Value,
         state: &FileTransport,
         origin: Option<&str>,
+        deadline: Instant,
     ) -> Result<Value> {
         // A bound call must never fall back to the only OTHER online instance.
         let route = origin
@@ -583,11 +668,24 @@ impl BridgeClient {
             let mut errors = Vec::new();
             let mut capabilities = Vec::new();
             let mut active = Vec::new();
+            // A process can leave a fresh heartbeat behind when its window closes.
+            // Reserve time to return other live instances within the original budget.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let per_host = remaining.saturating_sub((remaining / 5).min(Duration::from_millis(45)));
             let calls = instances.iter().map(|(instance, dir)| async move {
+                let reply = timeout(
+                    per_host,
+                    self.call_file_instance(method, params, state, instance, dir),
+                )
+                .await;
+                if reply.is_err() {
+                    self.counters.probe_timeouts.fetch_add(1, Ordering::Relaxed);
+                }
                 (
                     instance.clone(),
-                    self.call_file_instance(method, params, state, instance, dir)
-                        .await,
+                    reply
+                        .context("instance discovery timed out")
+                        .and_then(|v| v),
                 )
             });
             for (instance, result) in join_all(calls).await {

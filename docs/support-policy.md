@@ -5,7 +5,7 @@
 | 平台 | 入口 | 诊断依据 |
 | --- | --- | --- |
 | Windows SecureCRT / Xshell | 自包含 `.js` | 真正加载的 JScript、终端版本、必需原生 API、运行源码 SHA-256 |
-| macOS SecureCRT | 单个 `securecrt_bridge.py` | SecureCRT 内实际 Python、终端版本、原生 API、运行源码 SHA-256 |
+| macOS SecureCRT | 单个 `mcp-securecrt.py` | SecureCRT 内实际 Python、终端版本、原生 API、运行源码 SHA-256 |
 | 系统 OpenSSH | Rust + OS ssh | 本地 CLI 探测；实际认证/exec/PTY另行验收 |
 
 一键安装和增量 Codex 配置见[安装说明](installation.md)。优先复用 Mac 已有可用引擎；桥接仅用标准库，不需 pip。运行中的引擎由 SecureCRT 原生加载器选择，不依据外部 `python --version` 推断，也不在桥接诊断中设额外 Python 上限。若已经实际加载、必需能力存在且摘要匹配，未来 Python 版本不会因为任意硬编码最大版本被拒绝。

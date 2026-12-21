@@ -160,7 +160,7 @@ async function identityPreflight(binary, backends, explicit = []) {
     }
     if (!config.ipc_dir) {
       const actual = probe.stdout.match(/"adapter_sha256"\s*:\s*"([a-f0-9]{64})"/),
-        expected = hash(path.join(ROOT, "bridge/securecrt_bridge.py"));
+        expected = hash(path.join(ROOT, "bridge/mcp-securecrt.py"));
       assert(actual, "TCP runtime report must contain its loaded adapter identity");
       assert.equal(actual[1], expected, "running TCP adapter differs from repository source");
       identities.push({backend, expected_sha256: expected, running_sha256: actual[1]});
@@ -540,7 +540,7 @@ async function run(a) {
   }
   const sources = [
     "bridge/windows_bridge.js",
-    "bridge/securecrt_bridge.py",
+    "bridge/mcp-securecrt.py",
   ].filter((x) => fs.existsSync(path.join(ROOT, x)));
   const result = {
     scope: "real desktop / native SDK / SSH; UI startup separately checked",

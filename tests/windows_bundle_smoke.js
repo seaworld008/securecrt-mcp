@@ -54,6 +54,8 @@ async function run(binary) {
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert(r.stdout.includes("xshell_installed_script="));
     assert(r.stdout.includes("bridge_script="));
+    assert(r.stdout.includes("mcp-securecrt.js") && r.stdout.includes("mcp-xshell.js"));
+    assert(!r.stdout.includes("securecrt-mcp-securecrt.js") && !r.stdout.includes("securecrt-mcp-xshell.js"));
     for (const name of ["check-securecrt.cmd", "check-xshell.cmd"]) {
       r = await launch(name);
       assert.notEqual(r.code, 0, "absent bridge must not report success");
@@ -70,7 +72,14 @@ async function run(binary) {
     r = await launch("install.cmd", defaultEnv);
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert(fs.existsSync(path.join(env.USERPROFILE, ".securecrt-mcp/bin/securecrt-mcp.exe")));
-    assert(fs.existsSync(path.join(env.USERPROFILE, "Documents/NetSarang Computer/8/Xshell/Scripts/securecrt-mcp-xshell.js")));
+    assert(fs.existsSync(path.join(env.USERPROFILE, "Documents/NetSarang Computer/8/Xshell/Scripts/mcp-xshell.js")));
+    // Codex and the installed wrappers export even the default home.
+    const defaultRoot = path.join(env.USERPROFILE, ".securecrt-mcp");
+    const additional = path.join(env.USERPROFILE, "Documents/NetSarang Computer/7/Xshell/Scripts");
+    fs.mkdirSync(additional, {recursive:true});
+    r = await launch("install.cmd", {...defaultEnv,SECURECRT_MCP_HOME:defaultRoot});
+    assert.equal(r.code,0,r.stderr);
+    assert.equal(hash(path.join(additional,"mcp-xshell.js")),hash(path.join(defaultRoot,"xshell-scripts/mcp-xshell.js")));
     fs.writeFileSync(config, "this is invalid TOML");
     r = await launch("install.cmd");
     assert.notEqual(r.code, 0);

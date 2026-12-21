@@ -1,44 +1,21 @@
 //! User-scoped installation and additive Codex configuration. No PATH changes.
-use crate::{config, initialize, reject_symlink};
+pub(crate) mod transaction;
+use crate::{
+    config::{self, BridgeSecret, Config},
+    digest, reject_symlink,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 use toml_edit::{DocumentMut, value};
+use transaction::{Transaction, ensure_directory, read_optional};
+use uuid::Uuid;
 
-fn private_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
-    reject_symlink(path)?;
-    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if executable { 0o700 } else { 0o600 });
-    }
-    #[cfg(not(unix))]
-    let _ = executable;
-    use std::io::Write;
-    let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(error) = fs::rename(&temporary, path) {
-        // Only our create_new staging file is eligible for cleanup.
-        let _ = fs::remove_file(&temporary);
-        return Err(error).context("replace installed file");
-    }
-    Ok(())
-}
-
-fn install_binary(bin: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+fn install_binary(tx: &mut Transaction, bin: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     let destination = bin.join(name);
-    reject_symlink(&destination)?;
-    if destination.exists() && fs::read(&destination)? == bytes {
-        return Ok(destination);
-    }
-    match private_write(&destination, bytes, true) {
+    match tx.put(&destination, bytes, true) {
         Ok(()) => Ok(destination),
         Err(error)
             if cfg!(windows)
@@ -59,7 +36,7 @@ fn install_binary(bin: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
                     "installed digest path contains different bytes"
                 );
             } else {
-                private_write(&versioned, bytes, true)?;
+                tx.put(&versioned, bytes, true)?;
             }
             Ok(versioned)
         }
@@ -121,48 +98,294 @@ pub(crate) fn configure_codex(text: &str, binary: &Path, app_root: &Path) -> Res
     Ok(document.to_string())
 }
 
+pub(crate) fn setup_configuration(
+    tx: &mut Transaction,
+    root: &Path,
+    force: bool,
+    native: bool,
+) -> Result<()> {
+    let path = config::config_path()?;
+    reject_symlink(&path)?;
+    let settings = if !path.try_exists()? || force {
+        let settings = Config::default();
+        settings.validate()?;
+        tx.config(&path, toml::to_string_pretty(&settings)?.as_bytes())?;
+        settings
+    } else {
+        Config::load()?
+    };
+    for (backend, file) in [
+        ("securecrt", config::bridge_config_path()?),
+        ("xshell", config::xshell_bridge_config_path()?),
+    ] {
+        if !native && backend == "xshell" {
+            continue;
+        }
+        reject_symlink(&file)?;
+        let port = if backend == "xshell" {
+            settings
+                .bridge
+                .port
+                .checked_add(1)
+                .context("bridge port too high for Xshell")?
+        } else {
+            settings.bridge.port
+        };
+        let exists = file.try_exists()? && !force;
+        let mut secret = if exists {
+            if backend == "xshell" {
+                config::load_xshell_bridge_secret()?
+            } else {
+                config::load_bridge_secret()?
+            }
+        } else {
+            BridgeSecret {
+                host: settings.bridge.host.clone(),
+                port,
+                token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+                max_request_bytes: config::MAX_FRAME,
+                ipc_dir: None,
+            }
+        };
+        let mut changed = !exists;
+        if native && secret.ipc_dir.is_none() {
+            secret.ipc_dir = Some(
+                root.join(format!("{backend}-native-ipc"))
+                    .display()
+                    .to_string(),
+            );
+            changed = true;
+        }
+        if backend == "securecrt" && secret.port != port {
+            secret.port = port;
+            changed = true;
+        }
+        if changed {
+            tx.config(&file, &serde_json::to_vec_pretty(&secret)?)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Installed {
+    pub version: String,
+    pub sha256: String,
+    pub side_by_side: bool,
+}
+
+impl Installed {
+    pub fn path(&self, root: &Path) -> Result<PathBuf> {
+        ensure!(
+            self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid installed build digest"
+        );
+        let mut dir = root.join("bin");
+        reject_symlink(&dir)?;
+        if self.side_by_side {
+            dir.push(&self.sha256);
+            reject_symlink(&dir)?;
+        }
+        Ok(dir.join(binary_name()))
+    }
+}
+
+pub(crate) fn binary_name() -> &'static str {
+    if cfg!(windows) {
+        "securecrt-mcp.exe"
+    } else {
+        "securecrt-mcp"
+    }
+}
+
+pub(crate) fn installed(root: &Path) -> Result<Option<Installed>> {
+    read_optional(&root.join("installation.json"))?
+        .map(|data| serde_json::from_slice(&data).context("invalid installation receipt"))
+        .transpose()
+}
+
+pub(crate) fn version_tuple(s: &str) -> Result<[u64; 3]> {
+    s.split('-')
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid installed version"))
+}
+
+#[cfg(windows)]
+fn install_launchers(tx: &mut Transaction, root: &Path, exe: &Path) -> Result<()> {
+    let relative = exe.strip_prefix(root)?.display().to_string();
+    ensure!(
+        relative
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"\\\\-./".contains(&b)),
+        "unexpected launcher target"
+    );
+    for (name, args) in [
+        ("start-securecrt", "start --backend securecrt --interactive"),
+        ("start-xshell", "start --backend xshell --interactive"),
+        ("terminal-status", "terminals --summary"),
+        ("check-update", "update"),
+        ("update", "update --apply"),
+    ] {
+        let launcher = format!(
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\nset \"SECURECRT_MCP_HOME=%~dp0\"\r\n\"%~dp0{relative}\" {args}\r\nset \"result=%errorlevel%\"\r\npause\r\nexit /b %result%\r\n"
+        );
+        tx.put(
+            &root.join(format!("{name}.cmd")),
+            launcher.as_bytes(),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn install() -> Result<()> {
+    setup(true, false)
+}
+
+pub fn initialize(force: bool) -> Result<()> {
+    setup(false, force)
+}
+
+fn setup(register: bool, force: bool) -> Result<()> {
     let root = config::app_dir()?;
-    reject_symlink(&root)?;
-    let bin = root.join("bin");
-    reject_symlink(&bin)?;
-    fs::create_dir_all(&bin)?;
+    ensure_directory(&root)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
     }
-    let source = std::env::current_exe()?;
-    let name = if cfg!(windows) {
-        "securecrt-mcp.exe"
-    } else {
-        "securecrt-mcp"
-    };
-    let bytes = fs::read(&source)?;
-    let destination = install_binary(&bin, name, &bytes)?;
-    initialize(false)?;
-    let path = codex_path()?;
-    reject_symlink(&path)?;
-    let directory = path
-        .parent()
-        .context("Codex config directory unavailable")?;
-    fs::create_dir_all(directory)?;
-    let old = if path.exists() {
-        fs::read_to_string(&path)?
-    } else {
-        String::new()
-    };
-    let updated = configure_codex(&old, &destination, &root)?;
-    if old != updated {
-        private_write(&path, updated.as_bytes(), false)?;
+    let _guard = transaction::lock(&root, "setup.lock")?;
+    let prior = installed(&root)?;
+    let version = env!("CARGO_PKG_VERSION");
+    if let Some(old) = &prior {
+        ensure!(
+            version_tuple(&old.version)? <= version_tuple(version)?,
+            "newer MCP is installed. Use its matching package instead of downgrading"
+        );
     }
-    println!("installed_binary={}", destination.display());
-    println!("codex_config={}", path.display());
-    println!("安装完成。重新加载 Codex；在终端空闲时停止旧脚本并选择上面显示的固定入口。");
-    #[cfg(target_os = "macos")]
+    let codex = if register {
+        let path = codex_path()?;
+        let dir = path
+            .parent()
+            .context("Codex configuration directory unavailable")?;
+        let lock = transaction::lock(dir, "securecrt-mcp-install.lock")?;
+        let text = String::from_utf8(read_optional(&path)?.unwrap_or_default())?;
+        // Validate the whole managed TOML path before publishing any program or script.
+        configure_codex(&text, &root.join("bin").join(binary_name()), &root)?;
+        Some((path, text, lock))
+    } else {
+        None
+    };
+    let bytes = fs::read(std::env::current_exe()?)?;
+    let sha = digest::sha256_hex(&bytes);
+    ensure!(
+        register || prior.as_ref().is_none_or(|p| p.sha256 == sha),
+        "a different Codex-managed build is installed. Use install to update its executable and scripts together"
+    );
+    let bin = root.join("bin");
+    let first = !root.join("config.toml").try_exists()?;
+    let (destination, changed) = Transaction::run(|tx| {
+        setup_configuration(tx, &root, force, cfg!(windows))?;
+        let destination = if register {
+            ensure_directory(&bin)?;
+            let current = match &prior {
+                Some(old) => old.path(&root)?,
+                None => bin.join(binary_name()),
+            };
+            let old = read_optional(&current)?;
+            let identical = old.as_deref() == Some(bytes.as_slice());
+            if let Some(old) = old.filter(|bytes| {
+                !identical
+                    && prior
+                        .as_ref()
+                        .is_none_or(|p| p.sha256 == digest::sha256_hex(bytes))
+            }) {
+                let backup = root.join("previous");
+                ensure_directory(&backup)?;
+                tx.put(&backup.join(binary_name()), &old, true)?;
+                tx.put(
+                    &backup.join("SHA256"),
+                    digest::sha256_hex(&old).as_bytes(),
+                    false,
+                )?;
+            }
+            let dest = if identical && current != bin.join(binary_name()) {
+                current
+            } else {
+                install_binary(tx, &bin, binary_name(), &bytes)?
+            };
+            Some(dest)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        {
+            let previous = prior.as_ref().map(|i| i.path(&root)).transpose()?;
+            crate::portable::install_scripts(
+                tx,
+                &bytes,
+                &sha,
+                destination.as_deref().or(previous.as_deref()),
+            )?;
+        }
+        #[cfg(not(windows))]
+        tx.put(
+            &config::bridge_script_path()?,
+            crate::BRIDGE_SCRIPT.as_bytes(),
+            false,
+        )?;
+        #[cfg(not(windows))]
+        tx.retire(&root, "securecrt_bridge.py")?;
+        if let (Some(dest), Some((path, original, _))) = (&destination, &codex) {
+            ensure!(
+                read_optional(path)?.unwrap_or_default() == original.as_bytes(),
+                "Codex configuration changed during setup. Inspect edits first"
+            );
+            let updated = configure_codex(original, dest, &root)?;
+            let receipt = Installed {
+                version: version.into(),
+                sha256: sha.clone(),
+                side_by_side: dest != &bin.join(binary_name()),
+            };
+            tx.put(
+                &root.join("installation.json"),
+                &serde_json::to_vec_pretty(&receipt)?,
+                false,
+            )?;
+            #[cfg(windows)]
+            install_launchers(tx, &root, dest)?;
+            tx.config(path, updated.as_bytes())?;
+        }
+        Ok(destination)
+    })?;
+    let action = if changed == 0 {
+        "unchanged"
+    } else if first {
+        "installed"
+    } else if prior.as_ref().is_some_and(|p| p.sha256 == sha) {
+        "repaired"
+    } else {
+        "updated"
+    };
+    println!("securecrt-mcp {version} initialized at {}", root.display());
+    println!("setup={action} changed_files={changed}");
+    if let Some(path) = destination {
+        println!("installed_binary={}", path.display())
+    }
+    if let Some((path, _, _)) = codex {
+        println!("codex_config={}", path.display())
+    }
+    println!("bridge_script={}", config::bridge_script_path()?.display());
     println!(
-        "Mac 使用 SecureCRT 已加载的 Python 引擎；不修改 PATH，不安装 Python 包。缺少引擎时按终端自身提示安装支持的官方运行时并重启 SecureCRT，再运行 doctor。"
+        "Policy/token preserved unless --force was used. Backups may contain secrets. Keep them private."
+    );
+    println!(
+        "Reload the MCP client and the matching native entry when idle. Running sessions were not stopped."
     );
     Ok(())
 }
@@ -183,12 +406,23 @@ mod tests {
             .share_mode(1)
             .open(&original)
             .unwrap();
-        let updated = install_binary(&directory, "securecrt-mcp.exe", b"new image").unwrap();
+        let updated = Transaction::run(|tx| {
+            install_binary(tx, &directory, "securecrt-mcp.exe", b"new image")
+        })
+        .unwrap()
+        .0;
         assert_ne!(updated, original);
         assert_eq!(fs::read(&original).unwrap(), b"old pinned image");
         assert_eq!(fs::read(&updated).unwrap(), b"new image");
         assert_eq!(
-            install_binary(&directory, "securecrt-mcp.exe", b"new image").unwrap(),
+            Transaction::run(|tx| install_binary(
+                tx,
+                &directory,
+                "securecrt-mcp.exe",
+                b"new image"
+            ))
+            .unwrap()
+            .0,
             updated
         );
         drop(lock);

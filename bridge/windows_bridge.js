@@ -1,6 +1,6 @@
 // Windows Active Scripting bridge. ES3 only; native APIs stay on the host thread.
 // This module is also exercised with deterministic native API fixtures.
-var MCP_WINDOWS_VERSION = "0.5.8";
+var MCP_WINDOWS_VERSION = "0.6.0";
 function mcpFail(message) { throw String(message); }
 function mcpError(e) { return String(e.description || e.message || e) + (e.number ? " ("+e.number+")" : ""); }
 function mcpNow() { return new Date().getTime(); }
@@ -211,12 +211,19 @@ McpWindowsAdapter.prototype.session=function(id,retained) {
     }
     if(!e || e.invalid || (mcpNow()>e.expires && !retained && !this.unresolved[id])) mcpFail("stale_session: list and inspect again");
     if(this.backend=="xshell") {
-        var current=this.metadata();
-        if(current.session_name!=e.metadata.session_name || current.tab_text!=e.metadata.tab_text) {
-            if(!this.host.Session.SelectTabName(e.metadata.session_name || e.metadata.tab_text)) mcpFail("session_not_found");
-            this.observedApis["xsh.Session.SelectTabName"]=true;
+        try {
+            var current=this.metadata();
+            if(current.session_name!=e.metadata.session_name || current.tab_text!=e.metadata.tab_text) {
+                if(!this.host.Session.SelectTabName(e.metadata.session_name || e.metadata.tab_text)) {
+                    e.invalid=true;mcpFail("stale_session: named session closed");
+                }
+                this.observedApis["xsh.Session.SelectTabName"]=true;
+            }
+            if(!this.host.Session.Connected || mcpJson(this.metadata())!=mcpJson(e.metadata)) { e.invalid=true;mcpFail("stale_session: endpoint changed"); }
+        } catch(selectionError) {
+            if(e.invalid) throw selectionError;
+            e.invalid=true;mcpFail("stale_session: cannot verify named session");
         }
-        if(!this.host.Session.Connected || mcpJson(this.metadata())!=mcpJson(e.metadata)) { e.invalid=true;mcpFail("stale_session: endpoint changed"); }
     } else {
         if(!this.refreshTab(e,true)) mcpFail("stale_session: endpoint changed");
     }
@@ -242,13 +249,20 @@ McpWindowsAdapter.prototype.ping=function() {
         } catch(e) { apis[names[i]]=false;apiErrors[names[i]]=mcpError(e); }
     }
     if(this.backend=="xshell") apis["xsh.binding_reference_safe"]=true;
-    var result={bridge_version:MCP_WINDOWS_VERSION,protocol_version:2,script_engine:"JScript",python:null,platform:"Windows",architecture:this.runtime.architecture || "unknown",os_version:this.runtime.os_version || "unknown",adapter_sha256:this.sourceHash,api_capabilities:apis,api_errors:apiErrors,capabilities:this.capabilities(),metrics:this.metrics,unresolved_sessions:[]};
+    var result={bridge_version:MCP_WINDOWS_VERSION,host_pid:this.runtime.host_pid || null,active_captures:mcpCount(this.captures),protocol_version:2,script_engine:"JScript",python:null,platform:"Windows",architecture:this.runtime.architecture || "unknown",os_version:this.runtime.os_version || "unknown",adapter_sha256:this.sourceHash,api_capabilities:apis,api_errors:apiErrors,capabilities:this.capabilities(),metrics:this.metrics,unresolved_sessions:[]};
     result.recent_events=this.events;
     result[this.backend+"_version"]=this.runtime.terminal_version || "unknown";
     if(this.backend=="securecrt") result.securecrt_version=String(this.host.Version);
     for(var key in this.unresolved) if(mcpOwn(this.unresolved,key)) result.unresolved_sessions.push(this.unresolved[key]);
     result.unresolved=result.unresolved_sessions.length?result.unresolved_sessions[0]:null;
     return result;
+};
+McpWindowsAdapter.prototype.retireName=function(name,metadata) {
+    for(var k in this.sessions) if(mcpOwn(this.sessions,k)) {
+        var e=this.sessions[k];
+        if(!e.invalid && e.metadata.session_name==name &&
+           (!metadata || mcpJson(metadata)!=mcpJson(e.metadata))) e.invalid=true;
+    }
 };
 McpWindowsAdapter.prototype.list=function() {
     var out=[],errors=[],self=this;
@@ -285,12 +299,30 @@ McpWindowsAdapter.prototype.list=function() {
         }
     } else if(this.host.Session.Connected) {
         var original=this.metadata(),names=[original.session_name],seen={};
+        // Re-check previously observed names even when the original saved
+        // profile disappeared from the directory during the current run.
+        for(var previous in this.sessions) if(mcpOwn(this.sessions,previous) && !this.sessions[previous].invalid)
+            names.push(this.sessions[previous].metadata.session_name);
         if(this.discoverNames) names=names.concat(this.discoverNames());
         try {
-            for(var n=0;n<names.length && n<128;n++) {
+            var checked=0;
+            for(var n=0;n<names.length && checked<128;n++) {
                 var name=names[n];if(!name || seen["$"+name]) continue;seen["$"+name]=true;
-                try { if(name!=original.session_name) { var selected=this.host.Session.SelectTabName(name);this.observedApis["xsh.Session.SelectTabName"]=true;if(!selected) continue; } if(this.host.Session.Connected) add(null,0); }
-                catch(e) { errors.push({name:name,error:"session_select_failed"}); }
+                checked++;
+                try {
+                    if(name!=original.session_name) {
+                        var selected=this.host.Session.SelectTabName(name);this.observedApis["xsh.Session.SelectTabName"]=true;
+                        if(!selected) { this.retireName(name,null);continue; }
+                    }
+                    if(!this.host.Session.Connected) {this.retireName(name,null);continue;}
+                    var observed=this.metadata();
+                    if(observed.session_name!=name) {this.retireName(name,null);continue;}
+                    this.retireName(name,observed);
+                    add(null,0);
+                } catch(e) {
+                    this.retireName(name,null);
+                    errors.push({name:name,error:"session_select_failed"});
+                }
             }
         } finally { if(this.metadata().session_name!=original.session_name) this.host.Session.SelectTabName(original.session_name); }
     }
@@ -766,10 +798,14 @@ McpWindowsAdapter.prototype.maintain=function() {
     for(k in this.captures) if(mcpOwn(this.captures,k)) { c=this.captures[k];if(now>=c.until || now-c.heartbeat>10000) { this.record("watchdog",k);this.end({capture_id:k,confirmed_complete:false}); } }
     for(k in this.tokens) if(mcpOwn(this.tokens,k) && now>this.tokens[k].expires) delete this.tokens[k];
     for(k in this.attachments) if(mcpOwn(this.attachments,k) && now>this.attachments[k].expires) delete this.attachments[k];
-    for(k in this.sessions) if(mcpOwn(this.sessions,k) && now>this.sessions[k].expires && !this.unresolved[k]) {
+    for(k in this.sessions) if(mcpOwn(this.sessions,k) && (this.sessions[k].invalid || now>this.sessions[k].expires) && !this.unresolved[k]) {
         var protectedSession=false;
-        for(var aid in this.attachments) if(mcpOwn(this.attachments,aid) && this.attachments[aid].session==k) protectedSession=true;
         for(var cid in this.captures) if(mcpOwn(this.captures,cid) && this.captures[cid].session==k) protectedSession=true;
+        if(protectedSession) continue;
+        for(var aid in this.attachments) if(mcpOwn(this.attachments,aid) && this.attachments[aid].session==k) {
+            if(this.sessions[k].invalid) delete this.attachments[aid];
+            else protectedSession=true;
+        }
         if(!protectedSession) delete this.sessions[k];
     }
 };
@@ -858,9 +894,12 @@ function mcpNotifyStarted(fso,dir,backend,count) {
     mcpNotify(fso,dir,(backend=="xshell"?"Xshell":"SecureCRT")+" MCP \u5df2\u542f\u52a8\uff0c\u5df2\u8fde\u63a5\u4f1a\u8bdd\uff1a"+count+"\u3002\n\u5173\u95ed\u63d0\u793a\u540e\u7ee7\u7eed\u8fd0\u884c\u3002",64);
 }
 function mcpClaimHost(fso,root,backend,manifest) {
-    // SecureCRT enumerates all tabs in one process. Other processes have separate locks.
-    if(backend!="securecrt" || !/^[0-9]+$/.test(String(manifest.runtime.host_pid || ""))) return null;
-    var hosts=fso.BuildPath(root,"hosts");if(!fso.FolderExists(hosts)) fso.CreateFolder(hosts);
+    // Native selection is process-global. Each backend owns its own IPC root.
+    if((backend!="securecrt" && backend!="xshell") || !/^[1-9][0-9]*$/.test(String(manifest.runtime.host_pid || ""))) return null;
+    var hosts=fso.BuildPath(root,"hosts");
+    if(!fso.FolderExists(hosts)) {
+        try {fso.CreateFolder(hosts);} catch(starting) {if(!fso.FolderExists(hosts)) throw starting;}
+    }
     var path=fso.BuildPath(hosts,String(manifest.runtime.host_pid)),owner=fso.BuildPath(path,"owner.json"),leasePath=fso.BuildPath(path,"fence.lock"),lease,previous=null;
     if(fso.FolderExists(path)) {
         if(Number(fso.GetFolder(path).Attributes)&1024) mcpFail("invalid native host lock directory");
@@ -927,8 +966,17 @@ function mcpHostRecord(fso,lock,adapter,active) {
 function mcpServeWindows(host,backend,manifest,source) {
     if(mcpSha256(source)!=manifest.adapter_sha256) mcpFail("native bridge source mismatch");
     var fso=new ActiveXObject("Scripting.FileSystemObject"),root=manifest.ipc_dir;
-    function mkdir(path) { if(!fso.FolderExists(path)) { var parent=fso.GetParentFolderName(path);if(parent && !fso.FolderExists(parent)) mkdir(parent);fso.CreateFolder(path); } }
+    function mkdir(path) {
+        if(!fso.FolderExists(path)) {
+            var parent=fso.GetParentFolderName(path);
+            if(parent && !fso.FolderExists(parent)) mkdir(parent);
+            // Independent windows may create the shared instances directory at once.
+            try { fso.CreateFolder(path); } catch(created) { if(!fso.FolderExists(path)) throw created; }
+        }
+        if(Number(fso.GetFolder(path).Attributes)&1024) mcpFail("linked native IPC directory refused");
+    }
     var lock=mcpClaimHost(fso,root,backend,manifest);if(lock===false) return;
+    if(!lock) mcpFail("Cannot verify the terminal process identity. Close this startup and check Windows process access.");
     var dir=fso.BuildPath(fso.BuildPath(root,"instances"),manifest.bridge_instance);mkdir(dir);
     var ready=fso.BuildPath(dir,"ready.json"),adapter=new McpWindowsAdapter(host,backend,manifest.bridge_instance,manifest.runtime,manifest.adapter_sha256);
     if(lock) adapter.hostRecord=function() { mcpHostRecord(fso,lock,adapter,true); };
@@ -978,13 +1026,13 @@ function mcpServeWindows(host,backend,manifest,source) {
         // Xshell may still be completing its saved-session startup here.
         // Waiting on its screen before a capture can be permission denied;
         // observe this method only when actually pumping synchronous output.
-        mcpWriteJson(fso,fso.BuildPath(root,backend+"-status.json"),{state:"running",backend:backend,version:MCP_WINDOWS_VERSION,script_engine:"JScript",connected_sessions:initial.sessions.length,started_ms:mcpNow()});
+        mcpWriteJson(fso,fso.BuildPath(dir,"status.json"),{state:"running",backend:backend,version:MCP_WINDOWS_VERSION,script_engine:"JScript",connected_sessions:initial.sessions.length,started_ms:mcpNow()});
         mcpNotifyStarted(fso,dir,backend,initial.sessions.length);
         while(true) {
             if(lock && mcpParse(mcpReadUtf8(lock.owner)).bridge_instance!=adapter.instance) mcpFail("ownership_conflict: stopped native host generation");
             adapter.maintain();
             if(mcpNow()-heartbeat>=1000) {
-                mcpWriteJson(fso,ready,{bridge_instance:adapter.instance,host_pid:manifest.runtime.host_pid || null,bridge_version:MCP_WINDOWS_VERSION,protocol_version:2,script_engine:"JScript",last_poll_ms:mcpNow()});
+                mcpWriteJson(fso,ready,{bridge_instance:adapter.instance,host_pid:manifest.runtime.host_pid || null,backend:backend,adapter_sha256:manifest.adapter_sha256,bridge_version:MCP_WINDOWS_VERSION,protocol_version:2,script_engine:"JScript",last_poll_ms:mcpNow()});
                 mcpWriteJson(fso,fso.BuildPath(dir,"diagnostic.json"),{recent_events:adapter.events,metrics:adapter.metrics});
                 if(lock) adapter.hostRecord();
                 heartbeat=mcpNow();
@@ -1020,7 +1068,7 @@ function mcpServeWindows(host,backend,manifest,source) {
         var stillOwned=true;try { if(lock) stillOwned=mcpParse(mcpReadUtf8(lock.owner)).bridge_instance==adapter.instance; } catch(e) { stillOwned=false; }
         if(stillOwned) for(var id in adapter.captures) if(mcpOwn(adapter.captures,id)) adapter.end({capture_id:id,confirmed_complete:false});
         try { if(fso.FileExists(ready)) fso.DeleteFile(ready,true); } catch(e) {}
-        try { if(stillOwned) mcpWriteJson(fso,fso.BuildPath(root,backend+"-status.json"),{state:"stopped",backend:backend,stopped_ms:mcpNow()}); } catch(e) {}
+        try { if(stillOwned) mcpWriteJson(fso,fso.BuildPath(dir,"status.json"),{state:"stopped",backend:backend,stopped_ms:mcpNow()}); } catch(e) {}
         try { if(lock && stillOwned) mcpHostRecord(fso,lock,adapter,false); } catch(e) {}
     }
     if(adapter.stopRequested) mcpNotify(fso,root,(backend=="xshell"?"Xshell":"SecureCRT")+" MCP \u5df2\u505c\u6b62\u3002\nSSH \u8fde\u63a5\u4fdd\u6301\u4e0d\u53d8\uff1b\u9700\u8981\u65f6\u53ef\u91cd\u65b0\u8fd0\u884c\u6865\u63a5\u811a\u672c\u3002",64);

@@ -322,7 +322,7 @@ class FakeBridge {
         protocol_version: 2,
         python: "3.11.17",
         securecrt_version: "9.5.2",
-        adapter_sha256: hash(path.join(ROOT, "bridge/securecrt_bridge.py")),
+        adapter_sha256: hash(path.join(ROOT, "bridge/mcp-securecrt.py")),
         api_capabilities: Object.fromEntries(
           readJSON(
             path.join(ROOT, "support/policy.json"),

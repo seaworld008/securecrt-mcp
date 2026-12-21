@@ -104,6 +104,98 @@ class FileAdapter {
     assert(!this.error, this.error?.message);
   }
 }
+async function dynamicWindows(binary) {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"mcp-live-set-"));
+  const env={...process.env,SECURECRT_MCP_HOME:home};
+  let m;
+  const active=new Map(),all=[];
+  try {
+    const init=await command(binary,["init"],env);
+    assert.equal(init.code,0,init.stderr);
+    const config=path.join(home,"config.toml");
+    fs.writeFileSync(config,fs.readFileSync(config,"utf8").replace('mode = "client"', 'mode = "unrestricted"'));
+    for (const backend of ["securecrt","xshell"]) {
+      const file=path.join(home,backend==="securecrt"?"bridge.json":"xshell_bridge.json");
+      const secret=readJSON(fs.existsSync(file)?file:path.join(home,"bridge.json"));
+      secret.ipc_dir=path.join(home,backend+"-dynamic");
+      writeJSON(file,secret);
+      active.set(backend,{secret,windows:[]});
+    }
+    function add() {
+      for (const {secret,windows} of active.values()) {
+        const w=new FileAdapter(secret.ipc_dir,secret.token);
+        windows.push(w); all.push(w);
+      }
+    }
+    add();add();
+    m=await new MCP(binary,env).start();
+    const open=async(backend,w)=>{
+      const target=w.instance+"/session/1";
+      return (await m.tool("connector_open",{backend,target,mode:"exec"})).session_id;
+    };
+    const execute=async(sid,operation_id)=>m.tool("connector_exec",{
+      session_id:sid,command:"printf window",mode:"posix",operation_id,wait_ms:5000,
+    });
+    async function list(expected) {
+      const result=await m.tool("connector_list");
+      for (const [name,group] of active) {
+        const targets=result[name].map(item=>item.target);
+        assert.equal(targets.length,expected,name+" discovery");
+        assert.deepEqual(targets.sort(),group.windows.filter(w=>!w.offline).map(w=>w.instance+"/session/1").sort());
+      }
+      return result;
+    }
+    await list(2);
+    for(const [backend,{windows}] of active) {
+      windows[0].sid=await open(backend,windows[0]);
+      windows[1].sid=await open(backend,windows[1]);
+    }
+    add();add();
+    await list(4);
+    for(const [backend,{windows}] of active) {
+      assert.equal((await execute(windows[0].sid,backend+"-start")).state,"completed");
+      windows[3].sid=await open(backend,windows[3]);
+      // A newly closed process may leave a very fresh heartbeat. Avoid
+      // sending it any request other than the read-only discovery probe.
+      const ghost=windows[1];
+      ghost.close();ghost.publish();ghost.offline=true;
+    }
+    const partial=await list(3);
+    const metrics=await m.tool("connector_metrics");
+    for(const [backend,{windows}] of active) {
+      const errors=partial[backend+"_discovery"].errors;
+      assert(errors.some(e=>e.instance===windows[1].instance&&e.error.includes("timed out")));
+      assert.equal(metrics.backends[backend].bridge.discovery_instance_timeouts,1);
+      fs.rmSync(path.join(windows[1].directory,"ready.json"),{force:true});
+      windows[2].close();windows[2].offline=true;
+      fs.rmSync(path.join(windows[2].directory,"ready.json"),{force:true});
+      const stale=await m.tool("connector_heartbeat",{session_id:windows[1].sid},true);
+      assert(stale.error);
+      assert.equal((await execute(windows[3].sid,backend+"-survivor")).state,"completed");
+      assert.equal(windows[3].fake.sent.length,1);
+      assert.equal(windows[0].fake.sent.length,1);
+      assert.equal(windows[1].fake.sent.length,0);
+      assert.equal(windows[2].fake.sent.length,0);
+    }
+    await list(2);
+    add();add();
+    await list(4);
+    for(const [backend,{windows}] of active) {
+      const sid=await open(backend,windows[5]);
+      assert.equal((await execute(sid,backend+"-new")).state,"completed");
+      assert.equal(windows[5].fake.sent.length,1);
+      assert.equal(windows[4].fake.sent.length,0);
+      const response=await m.tool("connector_get_status",{operation_id:backend+"-start"});
+      assert.equal(response.state,"completed");
+    }
+    console.log("PASS: both desktop backends 2 to 4 to 2 to 4 windows, stale heartbeat isolation, exact routing and retained results");
+  } finally {
+    if (m) await m.close();
+    for(const w of all) w.close();
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+}
+
 async function ambiguousReceipt(binary) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "securecrt-receipts-")),
     env = { ...process.env, SECURECRT_MCP_HOME: home },
@@ -189,9 +281,15 @@ async function run(binary) {
         a = new FileAdapter(ipc, secret.token);
         b = new FileAdapter(ipc, secret.token);
         m = await new MCP(binary, env).start();
-        const discovery = (await m.tool("connector_list"))[backend];
+        // Simulate the native delete/rename gap during discovery itself.
+        a.pause(gap, 0.045);
+        const listed = await m.tool("connector_list");
+        const discovery = listed[backend];
         const binding = discovery.find((s) => s.id === a.instance + "/session/1");
-        assert(binding && binding.handle_kind === "discovery" && binding.requires_open);
+        const failed = listed[backend + "_discovery"]?.errors?.length || 0;
+        assert(binding && binding.handle_kind === "discovery" && binding.requires_open,
+          backend + " / " + gap + " discovery missing the original target, count=" +
+          discovery.length + " errors=" + failed + " probe_failed=" + !!listed[backend + "_error"]);
         assert.equal(binding.target, binding.id);
         const sid = (
           await m.tool("connector_open", {
@@ -252,6 +350,7 @@ async function run(binary) {
         fs.rmSync(home, { recursive: true, force: true });
       }
     }
+  await dynamicWindows(binary);
   await ambiguousReceipt(binary);
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"securecrt-mixed-"));
   const env={...process.env,SECURECRT_MCP_HOME:home};

@@ -18,7 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
-BRIDGE_VERSION = "0.5.8"
+BRIDGE_VERSION = "0.6.0"
 SCRIPT_SHA256 = None
 PROTOCOL_VERSION = 2
 MAX_FRAME = 262144
@@ -169,16 +169,25 @@ class NativeAdapter:
 
     def list_sessions(self):
         self.maintain()
-        result = []
+        result, live = [], {}
+        # Correlate the retained native objects once per discovery. The index is
+        # temporary and must never become the identity of a new attachment.
+        for sid, entry in self.sessions.items():
+            if self._alive(entry):
+                position = entry['tab'].Index
+                if position in live:
+                    fail('unstable_screen: tab identities changed during discovery')
+                live[position] = (sid, entry)
         for index in range(1, self.app.GetTabCount() + 1):
             tab = self.app.GetTab(index)
             if not tab.Session.Connected:
                 result.append(dict(id=None, index=index, caption=tab.Caption, connected=False))
                 continue
-            found = next(((sid, e) for sid, e in self.sessions.items()
-                          if self._alive(e) and e['tab'].Index == index), None)
+            found = live.get(index)
             if found:
                 sid, e = found
+                if not self._alive(e) or e['tab'].Index != index or metadata(tab) != e['metadata']:
+                    fail('unstable_screen: tab changed during discovery')
                 e['expires'] = self.now() + LEASE_MS
             else:
                 if len(self.sessions) >= 128: fail('session_limit')

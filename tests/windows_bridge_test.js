@@ -168,7 +168,7 @@ function fixture(backend) {
       "secret",
     );
   }
-  return { adapter, call, host, state, screens, tabs };
+  return { adapter, call, host, state, screens, tabs, makeScreen:screen };
 }
 check("normal stop requires authenticated idle and matching generation without terminal input", () => {
   for (const backend of ["securecrt", "xshell"]) {
@@ -241,6 +241,84 @@ check(
       assert.throws(() => ctx.mcpParse(text));
   },
 );
+for (const backend of ["securecrt", "xshell"]) {
+  check(backend + ": two to four live tabs, closure, same-name reopen, focus and no stale input", () => {
+    const f = fixture(backend), isCRT = backend === "securecrt";
+    f.adapter.discoverNames = () => Object.keys(f.screens);
+    function discover() {
+      const list = f.call("list_sessions");
+      assert(list.ok, list.error);
+      return Object.fromEntries(Array.from(list.result.sessions, row => [row.caption || row.session_name,row.id]));
+    }
+    function add(name) {
+      const tab = { Caption:name, Index:f.tabs.length+1, Screen:f.makeScreen(),
+        Session:{ Connected:true, Config:{GetOption(key) {
+          return {Hostname:name,Username:"tester",Port:22,"Protocol Name":"SSH2"}[key];
+        }}},
+      };
+      f.screens[name]=tab.Screen;
+      f.tabs.push(tab);
+    }
+    function close(name) {
+      const at=f.tabs.findIndex(tab=>tab.Caption===name);
+      assert.notEqual(at,-1);
+      f.tabs.splice(at,1)[0].Session.Connected=false;
+      delete f.screens[name];
+      if (f.state.selected===name) f.state.selected=Object.keys(f.screens)[0];
+      f.tabs.forEach((t,i)=>{t.Index=i+1});
+      now+=250;
+    }
+    const bind=sid=>f.call("attach",{session:sid}).result.attachment_id;
+    const heartbeat=aid=>f.call("heartbeat",{attachment_id:aid});
+    const original=discover(), a=bind(original.A), b=bind(original.B);
+    assert.equal(Object.keys(original).length,2);
+    add("C"); add("D");
+    const four=discover();
+    assert.equal(Object.keys(four).length,4);
+    assert.equal(four.A,original.A);
+    assert.equal(four.B,original.B);
+    const c=bind(four.C), d=bind(four.D);
+    f.state.selected="D";
+    close("B");close("C");
+    const survivors=discover();
+    assert.deepEqual(survivors,{A:original.A,D:four.D});
+    assert.equal(f.state.selected,"D");
+    assert(heartbeat(a).ok && heartbeat(d).ok);
+    add("B");add("C");
+    const reopened=discover();
+    for(const name of ["B","C"]) assert.notEqual(reopened[name],four[name]);
+    for(const aid of [b,c]){
+      assert(!heartbeat(aid).ok);
+      const old=f.call("prepare_and_begin",{attachment_id:aid,capture_id:"retired",text:"printf stale",runtime_ms:10000});
+      assert(!old.ok && old.sent===false);
+    }
+    assert.equal(f.state.sends.length,0);
+    const destinations=[];
+    for(const [name,s] of Object.entries(f.screens)) s.Send=()=>destinations.push(name);
+    assert(f.call("prepare_and_begin",{attachment_id:d,capture_id:"live-d",text:"printf D",runtime_ms:10000}).ok);
+    close("A"); add("E");
+    assert.equal(discover().D,four.D);
+    assert.deepEqual(destinations,["D"]);
+    assert(f.call("end",{capture_id:"live-d",confirmed_complete:true}).ok);
+    assert(!heartbeat(a).ok && heartbeat(d).ok);
+    if (isCRT) assert.equal(f.adapter.sessions[four.D].tab.Caption,"D");
+    // Rotation well beyond the native 128-handle cap must not leak retired tabs.
+    for(let i=0;i<160;i++){
+      add("rotate");
+      const active=discover();
+      assert(active.rotate && active.D===four.D);
+      const h=bind(active.rotate);
+      close("rotate");
+      assert.equal(discover().rotate,undefined);
+      assert(!heartbeat(h).ok);
+    }
+    assert(heartbeat(d).ok);
+    assert(Object.keys(f.adapter.sessions).length<10);
+    assert(Object.keys(f.adapter.attachments).length<10);
+    assert.deepEqual(destinations,["D"]);
+  });
+}
+
 check("SecureCRT: sibling close and reorder retain the connected native object, not its slot", () => {
   const f = fixture("securecrt");
   const [first, second] = f.call("list_sessions").result.sessions;
@@ -705,6 +783,38 @@ check(
     assert.equal(lines[lines.length - 1], "END 0");
   },
 );
+check("Xshell directly observing a failed name lookup invalidates the old target",()=>{
+  const f=fixture("xshell");
+  const b=f.call("list_sessions").result.sessions.find(x=>x.session_name==="B");
+  f.state.selected="A";
+  const select=f.host.Session.SelectTabName;
+  f.host.Session.SelectTabName=()=>{throw Error("closed")};
+  assert(!f.call("read_screen",{session:b.id}).ok);
+  f.host.Session.SelectTabName=select;
+  assert(!f.call("read_screen",{session:b.id}).ok);
+  assert.equal(f.state.sends.length,0);
+});
+check("Xshell discovery retires an unverified name after a native selection exception",()=>{
+  const f=fixture("xshell");
+  const before=f.call("list_sessions").result.sessions;
+  const b=before.find(x=>x.session_name==="B");
+  const attached=f.call("attach",{session:b.id}).result.attachment_id;
+  const select=f.host.Session.SelectTabName;
+  f.state.selected="A";
+  f.host.Session.SelectTabName=name=>{
+    if(name==="B") throw Error("removed during enumeration");
+    return select(name);
+  };
+  const incomplete=f.call("list_sessions").result;
+  assert.equal(incomplete.sessions.length,1);
+  assert.equal(incomplete.discovery.errors.length,1);
+  f.host.Session.SelectTabName=select;
+  const after=f.call("list_sessions").result.sessions;
+  assert.equal(after.find(x=>x.session_name==="A").id,before.find(x=>x.session_name==="A").id);
+  assert.notEqual(after.find(x=>x.session_name==="B").id,b.id);
+  assert(!f.call("heartbeat",{attachment_id:attached}).ok);
+  assert.equal(f.state.sends.length,0);
+});
 check("Xshell clamped scrollback recovers only its exact marker frame without dropping blank lines",()=>{
   const f=fixture("xshell"),s=f.screens.A,nonce="0123456789abcdef0123456789abcdef";
   s.CurrentRow=10290;s.Rows=50;
@@ -1093,8 +1203,8 @@ check(
     assert.deepEqual(Array.from(paths), ["C:\\ipc\\aaaa.request.json"]);
   },
 );
-check(
-  "SecureCRT process lock rejects a second start without changing the first instance",
+for (const backend of ["securecrt", "xshell"]) check(
+  backend + " process lock rejects a second start without changing the first instance",
   () => {
     const folders = new Set(["C:\\ipc"]),
       files = new Map(),
@@ -1152,14 +1262,14 @@ check(
     ctx.mcpReadUtf8 = (p) => files.get(p);
     ctx.mcpNotify = (f, d, m) => notices.push(m);
     try {
-      const owner = ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+      const owner = ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
         runtime: { host_pid: 123 },
         bridge_instance: "first",
       });
       assert.equal(typeof owner.owner, "string");
       assert.equal(held.size,0,"native Cancel must not retain a lifetime COM stream");
       assert.equal(
-        ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+        ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
           runtime: { host_pid: 123 },
           bridge_instance: "second",
         }),
@@ -1168,14 +1278,14 @@ check(
       assert.equal(JSON.parse(files.get(owner.owner)).bridge_instance, "first");
       assert.equal(notices.length, 1);
       assert.notEqual(
-        ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+        ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
           runtime: { host_pid: 456 },
           bridge_instance: "other-process",
         }),
         false,
       );
       assert.equal(
-        ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+        ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
           runtime: { host_pid: "../unsafe" },
           bridge_instance: "invalid",
         }),
@@ -1185,7 +1295,7 @@ check(
       const paused=JSON.parse(files.get(owner.owner));paused.capture_count=1;
       files.set(owner.owner,JSON.stringify(paused));
       assert.equal(
-        ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+        ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
           runtime: { host_pid: 123 },
           bridge_instance: "recovered",
         }),
@@ -1193,9 +1303,9 @@ check(
       );
       assert.equal(JSON.parse(files.get(owner.owner)).bridge_instance, "first");
       paused.capture_count=0;paused.unresolved_count=1;files.set(owner.owner,JSON.stringify(paused));
-      assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc","securecrt",{runtime:{host_pid:123},bridge_instance:"uncertain"}),false);
+      assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc",backend,{runtime:{host_pid:123},bridge_instance:"uncertain"}),false);
       paused.unresolved_count=0;files.set(owner.owner,JSON.stringify(paused));
-      const restarted = ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+      const restarted = ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
         runtime: { host_pid: 123 },
         bridge_instance: "restarted",
       });
@@ -1209,10 +1319,10 @@ check(
       fso.MoveFile=()=>{throw Error("owner replacement denied");};
       assert.throws(()=>ctx.mcpHostRecord(fso,restarted,{instance:"restarted",captures:{owned:{}},unresolved:{}},true),/state was not persisted/);
       assert.equal(held.size,0,"failed owner persistence releases its short lock");
-      assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc","securecrt",{runtime:{host_pid:123},bridge_instance:"unsafe-reclaim"}),false,"missing owner after failed replacement never authorizes takeover");
+      assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc",backend,{runtime:{host_pid:123},bridge_instance:"unsafe-reclaim"}),false,"missing owner after failed replacement never authorizes takeover");
       fso.MoveFile=move;files.set(restarted.owner,JSON.stringify({bridge_instance:"restarted",last_poll_ms:now,fenced:true,active:true,capture_count:0,unresolved_count:0}));
       assert.equal(
-        ctx.mcpClaimHost(fso, "C:\\ipc", "securecrt", {
+        ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
           runtime: { host_pid: 123 },
           bridge_instance: "duplicate",
         }),

@@ -1,6 +1,6 @@
 # 故障排查
 
-安装和更新见[一键安装](installation.md)。Windows只有`.js`入口；Mac只有单个`securecrt_bridge.py`原生层。不要向Windows安装Python/pywin32来修复当前桥接。
+安装和更新见[一键安装](installation.md)。Windows只有`.js`入口；Mac只有单个`mcp-securecrt.py`原生层。不要向Windows安装Python/pywin32来修复当前桥接。
 
 **版本或摘要不匹配**：新包执行`install`或当前二进制执行`upgrade`，空闲时取消原脚本并选择固定入口，重启MCP并重新发现目标。文件更新不替换内存实例；普通升级不使用`init --force`。
 

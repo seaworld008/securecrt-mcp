@@ -1,4 +1,4 @@
-> 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `securecrt_bridge.py` 原生层，工具均为 JS/Rust。
+> 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `mcp-securecrt.py` 原生层，工具均为 JS/Rust。
 
 # 桌面客户端测试与验收规范
 
@@ -22,9 +22,9 @@ SecureCRT 强制要求语言脚本头，Xshell 使用 `Main()` 入口，因此�
 
 | 系统 / 客户端 | 选择的入口 | 运行要求 |
 | --- | --- | --- |
-| Windows Xshell | `securecrt-mcp-xshell.js` | 包内自带 Rust 程序；不用安装 Python、pywin32 或 Rust |
-| Windows SecureCRT | `securecrt-mcp-securecrt.js` | 包内自带 Rust 程序；不用修改 SecureCRT Python 设置 |
-| macOS SecureCRT | `securecrt_bridge.py`，由 `init/upgrade` 安装 | 使用 SecureCRT 实际加载的兼容 Python 引擎；JScript 入口不适用于 Mac |
+| Windows Xshell | `mcp-xshell.js` | 包内自带 Rust 程序；不用安装 Python、pywin32 或 Rust |
+| Windows SecureCRT | `mcp-securecrt.js` | 包内自带 Rust 程序；不用修改 SecureCRT Python 设置 |
+| macOS SecureCRT | `mcp-securecrt.py`，由 `init/upgrade` 安装 | 使用 SecureCRT 实际加载的兼容 Python 引擎；JScript 入口不适用于 Mac |
 | OpenSSH | 同一个 Rust 程序的 `backend=openssh` | 系统 OpenSSH、现有 Agent 和 known_hosts；不自动接管其他工具的登录会话 |
 
 Windows 解压发布包后，在终端「运行脚本」中选择对应 `.js`。首次运行自动
@@ -162,7 +162,7 @@ cargo build --release --locked
 ./target/release/securecrt-mcp doctor --offline
 ```
 
-在 SecureCRT 中闲时取消旧脚本，运行 `~/.securecrt-mcp/securecrt_bridge.py`。
+在 SecureCRT 中闲时取消旧脚本，运行 `~/.securecrt-mcp/mcp-securecrt.py`。
 然后运行在线 `doctor`，确认报告中的 **实际加载 Python**、终端版本、
 原生 API 和摘要。已有引擎满足该安装版要求时无需再安装；不把外部
 `python --version` 当作 SecureCRT 引擎证据。

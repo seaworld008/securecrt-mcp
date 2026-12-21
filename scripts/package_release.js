@@ -43,7 +43,7 @@ function manifest(binary, target) {
     ...walk(path.join(root, "bridge")).filter((n) => n.endsWith(".js")),
   );
   if (!target.toLowerCase().includes("windows"))
-    files.push(path.join(root, "bridge/securecrt_bridge.py"));
+    files.push(path.join(root, "bridge/mcp-securecrt.py"));
   files.push(
     ...walk(path.join(root, "tests")).filter((n) => n.endsWith(".js")),
     ...walk(path.join(root, "scripts")).filter((n) => n.endsWith(".js")),
