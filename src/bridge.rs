@@ -93,7 +93,6 @@ enum Transport {
 struct FileTransport {
     root: PathBuf,
     lanes: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    routes: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -102,6 +101,7 @@ struct Counters {
     reused: AtomicU64,
     calls: AtomicU64,
     failures: AtomicU64,
+    timeouts: AtomicU64,
     total_us: AtomicU64,
     connect_us: AtomicU64,
 }
@@ -112,11 +112,69 @@ pub struct BridgeClient {
     secret: Arc<BridgeSecret>,
     transport: Arc<Transport>,
     fast: Arc<OnceCell<bool>>,
+    native_log: Arc<OnceCell<bool>>,
     client_id: Arc<String>,
     counters: Arc<Counters>,
 }
 
 impl BridgeClient {
+    /// Read only this job's native raw log under its authenticated file-IPC instance.
+    /// Never accept a bridge-supplied arbitrary path or follow a reparse point.
+    pub async fn capture_log_path(
+        &self,
+        session: &str,
+        id: &str,
+        supplied: &str,
+    ) -> Result<PathBuf> {
+        let Transport::File { state } = self.transport.as_ref() else {
+            anyhow::bail!("native raw log requires file IPC");
+        };
+        let instance = session.split('/').next().context("missing instance")?;
+        ensure!(
+            Uuid::parse_str(instance).is_ok() && Uuid::parse_str(id).is_ok(),
+            "invalid capture log identity"
+        );
+        let name = if Path::new(supplied).file_name().and_then(|n| n.to_str())
+            == Some(format!("{id}.capture.log").as_str())
+        {
+            format!("{id}.capture.log")
+        } else {
+            format!("{id}.capture.raw")
+        };
+        let expected = state.root.join("instances").join(instance).join(&name);
+        ensure!(
+            Path::new(supplied) == expected,
+            "capture log path does not match the owned job"
+        );
+        let root = fs::canonicalize(&state.root).await?;
+        let mut checked = state.root.clone();
+        for part in ["instances", instance, &name] {
+            checked.push(part);
+            let metadata = fs::symlink_metadata(&checked).await?;
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "capture log links are not permitted"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    metadata.file_attributes() & 0x400 == 0,
+                    "capture log reparse points are not permitted"
+                );
+            }
+        }
+        ensure!(
+            fs::canonicalize(&expected).await? == root.join("instances").join(instance).join(&name),
+            "capture log escaped its instance directory"
+        );
+        ensure!(
+            fs::metadata(&expected).await?.is_file(),
+            "capture log is not a file"
+        );
+        Ok(expected)
+    }
+
     pub fn new(config: BridgeConfig, secret: BridgeSecret) -> Result<Self> {
         ensure!(
             config.host == "127.0.0.1" && secret.host == config.host && secret.port == config.port,
@@ -152,7 +210,6 @@ impl BridgeClient {
                 state: Arc::new(FileTransport {
                     root: ipc_dir,
                     lanes: Mutex::new(HashMap::new()),
-                    routes: Mutex::new(HashMap::new()),
                 }),
             },
         ))
@@ -164,6 +221,7 @@ impl BridgeClient {
             secret: Arc::new(secret),
             transport: Arc::new(transport),
             fast: Arc::new(OnceCell::new()),
+            native_log: Arc::new(OnceCell::new()),
             client_id: Arc::new(Uuid::new_v4().to_string()),
             counters: Arc::new(Counters::default()),
         }
@@ -174,6 +232,11 @@ impl BridgeClient {
             .fast
             .get_or_try_init(|| async {
                 let info = self.call("ping", json!({})).await?;
+                let native_log = matches!(self.transport.as_ref(), Transport::File { .. })
+                    && info["capabilities"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|v| v == "native_log_capture"));
+                let _ = self.native_log.set(native_log);
                 Ok::<bool, anyhow::Error>(
                     info["capabilities"]
                         .as_array()
@@ -182,23 +245,77 @@ impl BridgeClient {
             })
             .await?)
     }
+    pub async fn supports_native_log(&self) -> Result<bool> {
+        self.supports_fast().await?;
+        Ok(*self.native_log.get().unwrap_or(&false))
+    }
+
+    pub async fn attachment_runtime(&self, id: &str) -> Result<Value> {
+        let params = if matches!(self.transport.as_ref(), Transport::File { .. }) {
+            json!({"attachment_id": id})
+        } else {
+            json!({})
+        };
+        self.call("ping", params).await
+    }
+
+    /// Stop one explicitly selected idle Windows generation; never broadcast or retry.
+    pub async fn stop_native_host(&self, instance: &str) -> Result<Value> {
+        let Transport::File { state } = self.transport.as_ref() else {
+            anyhow::bail!("normal native stop requires Windows file IPC");
+        };
+        let directory = require_file_instance(&state.root, instance).await?;
+        let runtime = self
+            .call_file_instance("ping", &json!({}), state, instance, &directory)
+            .await?;
+        ensure!(
+            runtime["platform"] == "Windows"
+                && runtime["capabilities"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|v| v == "graceful_stop")),
+            "loaded bridge does not support normal stop; upgrade and reload it first"
+        );
+        self.call_file_instance(
+            "stop_host",
+            &json!({"confirmed_idle":true,"bridge_instance":instance,"adapter_sha256":runtime["adapter_sha256"]}),
+            state,
+            instance,
+            &directory,
+        ).await
+    }
 
     /// Doctor validates every process, rather than the representative ping used
     /// for fast-path negotiation. No remote input is sent by these requests.
     pub async fn runtime_reports(&self) -> Result<Vec<Value>> {
+        self.runtime_reports_for(None).await
+    }
+
+    /// Validate a requested instance before pinging; never substitute another host.
+    pub async fn runtime_reports_for(&self, selected: Option<&str>) -> Result<Vec<Value>> {
         match self.transport.as_ref() {
             Transport::Tcp { .. } => {
+                ensure!(
+                    selected.is_none(),
+                    "instance selection requires native file IPC"
+                );
                 Ok(vec![json!({"runtime":self.call("ping",json!({})).await?})])
             }
             Transport::File { state } => {
-                let instances = self.file_instances(state).await?;
+                let mut instances = self.file_instances(state).await?;
+                if let Some(selected) = selected {
+                    instances.retain(|(instance, _)| instance == selected);
+                    ensure!(
+                        !instances.is_empty(),
+                        "selected native instance is not online"
+                    );
+                }
                 ensure!(
                     !instances.is_empty(),
-                    "Xshell bridge is not running; start its script"
+                    "Terminal bridge is not running; start its script"
                 );
                 let calls = instances.iter().map(|(instance, path)| async move {
                     match self
-                        .call_file_instance("ping", json!({}), state, instance, path)
+                        .call_file_instance("ping", &json!({}), state, instance, path)
                         .await
                     {
                         Ok(runtime) => json!({"instance":instance,"runtime":runtime}),
@@ -218,31 +335,70 @@ impl BridgeClient {
         };
         json!({"connections_opened":c.connects.load(Ordering::Relaxed),"connections_reused":c.reused.load(Ordering::Relaxed),
             "bridge_rpc_calls":c.calls.load(Ordering::Relaxed),"bridge_rpc_failures":c.failures.load(Ordering::Relaxed),
+            "bridge_rpc_timeouts":c.timeouts.load(Ordering::Relaxed),
             "bridge_rpc_total_us":c.total_us.load(Ordering::Relaxed),"connect_total_us":c.connect_us.load(Ordering::Relaxed),
-            "pool_lanes":4,"transport":transport,"automatic_replay":false})
+            "pool_lanes":if transport == "tcp" {4} else {1},
+            "lane_scope":if transport == "tcp" {"connection_pool"} else {"per_instance"},
+            "transport":transport,"automatic_replay":false})
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.rpc(method, params, None, None).await
+    }
+
+    pub async fn probe_sessions(&self, budget: Duration) -> Result<Value> {
+        self.rpc("list_sessions", json!({}), None, Some(budget))
+            .await
+    }
+
+    // Capture-only RPCs carry no session over the wire. Route them with
+    // the original command's immutable session instead of a growing ID cache.
+    pub async fn call_capture(&self, session: &str, method: &str, params: Value) -> Result<Value> {
+        ensure!(
+            matches!(method, "poll" | "poll_bulk" | "end" | "stream_write"),
+            "invalid capture method"
+        );
+        self.rpc(method, params, Some(session), None).await
+    }
+
+    async fn rpc(
+        &self,
+        method: &str,
+        params: Value,
+        origin: Option<&str>,
+        budget: Option<Duration>,
+    ) -> Result<Value> {
         let started = Instant::now();
         self.counters.calls.fetch_add(1, Ordering::Relaxed);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        params["capture_id"].as_str().unwrap_or("").hash(&mut h);
-        let lane = if matches!(method, "poll" | "poll_bulk") {
-            1 + (h.finish() as usize % 3)
-        } else {
-            0
-        };
-        let result = timeout(
-            Duration::from_millis(self.config.request_timeout_ms),
-            async {
-                match self.transport.as_ref() {
-                    Transport::Tcp { lanes } => self.call_tcp(method, params, lane, lanes).await,
-                    Transport::File { state } => self.call_file(method, params, state).await,
+        let limit = Duration::from_millis(self.config.request_timeout_ms);
+        let result = timeout(budget.map_or(limit, |b| b.min(limit)), async {
+            match self.transport.as_ref() {
+                Transport::Tcp { lanes } => {
+                    let lane = if matches!(method, "poll" | "poll_bulk") {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        params["capture_id"].as_str().unwrap_or("").hash(&mut h);
+                        1 + (h.finish() as usize % (lanes.len() - 1))
+                    } else {
+                        0
+                    };
+                    self.call_tcp(method, params, lane, lanes).await
                 }
-            },
-        )
-        .await
-        .context("bridge timeout: outcome may be unknown; NEVER automatically replay a command")?;
+                Transport::File { state } => self.call_file(method, &params, state, origin).await,
+            }
+        })
+        .await;
+        // Account for deadline failures too. Returning via ? here previously
+        // omitted both their latency and the failure from connector_metrics.
+        if result.is_err() {
+            self.counters.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = result
+            .context(if method == "list_sessions" {
+                "session probe timed out"
+            } else {
+                "bridge timeout: outcome may be unknown; NEVER automatically replay a command"
+            })
+            .and_then(|response| response);
         self.counters
             .total_us
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -331,7 +487,14 @@ impl BridgeClient {
                 break;
             }
         }
-        self.finish_response(serde_json::from_slice(&frame)?, &id)
+        let response: Value = serde_json::from_slice(&frame)?;
+        let persistent = response["persistent"].as_bool() == Some(true);
+        let result = self.finish_response(response, &id);
+        if result.is_ok() && persistent && connection.reader.buffer().is_empty() {
+            connection.used = Instant::now();
+            *guard = Some(connection);
+        }
+        result
     }
 
     async fn file_instances(&self, state: &FileTransport) -> Result<Vec<(String, PathBuf)>> {
@@ -378,41 +541,38 @@ impl BridgeClient {
 
     async fn file_lane(&self, state: &FileTransport, instance: &str) -> Arc<Mutex<()>> {
         let mut lanes = state.lanes.lock().await;
+        // A caller or waiter retains its own Arc until the exchange ends.
+        lanes.retain(|id, lane| id == instance || Arc::strong_count(lane) > 1);
         lanes
             .entry(instance.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
-    async fn call_file(&self, method: &str, params: Value, state: &FileTransport) -> Result<Value> {
-        // Session/attachment identities and capture routes remain authoritative
-        // across a transient heartbeat publication gap. Never fall back to the
-        // only OTHER online instance when an already-bound instance is missing.
-        let route_key = ["session", "attachment_id", "capture_id"]
-            .iter()
-            .find_map(|key| params[*key].as_str())
-            .map(str::to_owned);
-        if let Some(key) = route_key.as_deref() {
-            let instance = {
-                let routes = state.routes.lock().await;
-                key.split_once('/')
-                    .map(|(prefix, _)| prefix.to_owned())
-                    .or_else(|| routes.get(key).cloned())
-            };
-            if let Some(instance) = instance {
-                let directory = require_file_instance(&state.root, &instance).await?;
-                let value = self
-                    .call_file_instance(method, params.clone(), state, &instance, &directory)
-                    .await?;
-                let mut routes = state.routes.lock().await;
-                routes.insert(key.to_owned(), instance.clone());
-                if let Some(capture) = value["capture_id"].as_str() {
-                    routes.insert(capture.to_owned(), instance);
-                }
-                return Ok(value);
-            }
-            anyhow::bail!("unbound terminal handle; list and attach to an explicit instance first");
+    async fn call_file(
+        &self,
+        method: &str,
+        params: &Value,
+        state: &FileTransport,
+        origin: Option<&str>,
+    ) -> Result<Value> {
+        // A bound call must never fall back to the only OTHER online instance.
+        let route = origin
+            .or_else(|| params["session"].as_str())
+            .or_else(|| params["attachment_id"].as_str());
+        if let Some(key) = route {
+            let (instance, _) = key.split_once('/').context(
+                "unbound terminal handle; list and attach to an explicit instance first",
+            )?;
+            let directory = require_file_instance(&state.root, instance).await?;
+            return self
+                .call_file_instance(method, params, state, instance, &directory)
+                .await;
         }
+        ensure!(
+            params["capture_id"].is_null(),
+            "unbound capture; original terminal session required"
+        );
         let instances = self.file_instances(state).await?;
         ensure!(
             !instances.is_empty(),
@@ -423,15 +583,12 @@ impl BridgeClient {
             let mut errors = Vec::new();
             let mut capabilities = Vec::new();
             let mut active = Vec::new();
-            let calls = instances.iter().map(|(instance, dir)| {
-                let params = params.clone();
-                async move {
-                    (
-                        instance.clone(),
-                        self.call_file_instance(method, params, state, instance, dir)
-                            .await,
-                    )
-                }
+            let calls = instances.iter().map(|(instance, dir)| async move {
+                (
+                    instance.clone(),
+                    self.call_file_instance(method, params, state, instance, dir)
+                        .await,
+                )
             });
             for (instance, result) in join_all(calls).await {
                 match result {
@@ -470,51 +627,22 @@ impl BridgeClient {
             value["instances"] = json!(instances.iter().map(|(id, _)| id).collect::<Vec<_>>());
             return Ok(value);
         }
-        let route_key = ["session", "attachment_id", "capture_id"]
-            .iter()
-            .find_map(|key| params[*key].as_str())
-            .map(str::to_owned);
-        let selected = if let Some(key) = route_key.as_deref() {
-            let routes = state.routes.lock().await;
-            key.split('/')
-                .next()
-                .and_then(|prefix| instances.iter().find(|(id, _)| id == prefix).cloned())
-                .or_else(|| {
-                    routes.get(key).and_then(|id| {
-                        instances
-                            .iter()
-                            .find(|(candidate, _)| candidate == id)
-                            .cloned()
-                    })
-                })
-        } else {
-            None
+        let [(instance, directory)] = instances.as_slice() else {
+            anyhow::bail!(
+                "Terminal instance route is ambiguous; use a session or attachment returned by connector_list/connector_open"
+            );
         };
-        let selected = selected.or_else(|| (instances.len() == 1).then(|| instances[0].clone()))
-            .context("Terminal instance route is ambiguous; use a session or attachment returned by connector_list/connector_open")?;
-        let value = self
-            .call_file_instance(method, params.clone(), state, &selected.0, &selected.1)
-            .await?;
-        if let Some(key) = route_key {
-            state.routes.lock().await.insert(key, selected.0.clone());
-        }
-        if let Some(key) = value["capture_id"].as_str() {
-            state
-                .routes
-                .lock()
-                .await
-                .insert(key.to_owned(), selected.0.clone());
-        }
-        Ok(value)
+        self.call_file_instance(method, params, state, instance, directory)
+            .await
     }
 
     async fn call_file_instance(
         &self,
         method: &str,
-        params: Value,
+        params: &Value,
         state: &FileTransport,
         instance: &str,
-        ipc_dir: &PathBuf,
+        ipc_dir: &Path,
     ) -> Result<Value> {
         let lane = self.file_lane(state, instance).await;
         let _guard = lane.lock().await;
@@ -523,10 +651,11 @@ impl BridgeClient {
         let request = ipc_dir.join(format!("{id}.request.json"));
         let temporary = ipc_dir.join(format!(".{id}.request.tmp"));
         let response_path = ipc_dir.join(format!("{id}.response.json"));
-        fs::write(&temporary, self.request(method, &params, &id)?).await?;
+        fs::write(&temporary, self.request(method, params, &id)?).await?;
         fs::rename(&temporary, &request).await?;
         self.counters.connects.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_millis(self.config.request_timeout_ms);
+        let mut poll_delay_ms = 1;
         loop {
             match read_ipc(
                 &response_path,
@@ -552,7 +681,10 @@ impl BridgeClient {
                     "Terminal IPC timeout: outcome may be unknown; NEVER automatically replay a command"
                 ));
             }
-            sleep(Duration::from_millis(20)).await;
+            // Fast replies need not pay a fixed 20 ms floor on every RPC.
+            // Back off for native waits; poll only this response, never resend.
+            sleep(Duration::from_millis(poll_delay_ms)).await;
+            poll_delay_ms = (poll_delay_ms * 2).min(20);
         }
     }
 
@@ -612,5 +744,145 @@ mod file_read_tests {
         assert!(read_ipc(&path, Duration::from_millis(30)).await.is_err());
         drop(held);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovery_deadline_counts_one_failed_rpc_without_replay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = BridgeConfig {
+            port: listener.local_addr().unwrap().port(),
+            request_timeout_ms: 5000,
+            ..BridgeConfig::default()
+        };
+        let secret = BridgeSecret {
+            host: config.host.clone(),
+            port: config.port,
+            token: "fixture-only".into(),
+            max_request_bytes: MAX_FRAME,
+            ipc_dir: None,
+        };
+        let client = BridgeClient::new(config, secret).unwrap();
+        // The listener never replies. The shorter read-only discovery budget
+        // must be charged to the transport, including the elapsed time.
+        let error = client
+            .probe_sessions(Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("probe timed out"));
+        let stats = client.metrics();
+        assert_eq!(stats["bridge_rpc_calls"], 1);
+        assert_eq!(stats["bridge_rpc_failures"], 1);
+        assert_eq!(stats["bridge_rpc_timeouts"], 1);
+        assert!(stats["bridge_rpc_total_us"].as_u64().unwrap() >= 70_000);
+        assert_eq!(stats["automatic_replay"], false);
+    }
+
+    #[tokio::test]
+    async fn ipc_lanes_preserve_waiters_but_release_unused_instances() {
+        let root = std::env::temp_dir().join(format!("lane-test-{}", Uuid::new_v4()));
+        let secret = BridgeSecret {
+            host: "127.0.0.1".into(),
+            port: 8765,
+            token: "fixture-only".into(),
+            max_request_bytes: MAX_FRAME,
+            ipc_dir: None,
+        };
+        let client = BridgeClient::new_file(BridgeConfig::default(), secret, root).unwrap();
+        let Transport::File { state } = client.transport.as_ref() else {
+            unreachable!()
+        };
+        let a = client.file_lane(state, "a").await;
+        let guard = a.lock().await;
+        for i in 0..100 {
+            drop(client.file_lane(state, &format!("other-{i}")).await);
+        }
+        let also_a = client.file_lane(state, "a").await;
+        assert!(Arc::ptr_eq(&a, &also_a));
+        assert!(also_a.try_lock().is_err());
+        assert_eq!(state.lanes.lock().await.len(), 1);
+        drop(guard);
+        let error = client
+            .call("poll", json!({"capture_id": "no-origin"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unbound capture"));
+        assert_eq!(client.metrics()["connections_opened"], 0);
+    }
+}
+
+#[cfg(test)]
+mod capture_log_tests {
+    use super::*;
+    #[tokio::test]
+    async fn capture_paths_are_bound_to_the_exact_instance_and_job() {
+        let root = std::env::temp_dir().join(format!("capture-root-{}", Uuid::new_v4()));
+        let instance = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4().to_string();
+        let directory = root.join("instances").join(&instance);
+        fs::create_dir_all(&directory).await.unwrap();
+        let owned = directory.join(format!("{id}.capture.raw"));
+        fs::write(&owned, b"owned output").await.unwrap();
+        let secret = BridgeSecret {
+            host: "127.0.0.1".into(),
+            port: 8765,
+            token: "fixture-only".into(),
+            max_request_bytes: MAX_FRAME,
+            ipc_dir: Some(root.to_string_lossy().into_owned()),
+        };
+        let client = BridgeClient::new_file(BridgeConfig::default(), secret, root.clone()).unwrap();
+        let session = format!("{instance}/session/1");
+        assert_eq!(
+            client
+                .capture_log_path(&session, &id, &owned.to_string_lossy())
+                .await
+                .unwrap(),
+            owned
+        );
+        assert!(
+            client
+                .capture_log_path(
+                    &session,
+                    &Uuid::new_v4().to_string(),
+                    &owned.to_string_lossy()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .capture_log_path(&Uuid::new_v4().to_string(), &id, &owned.to_string_lossy())
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .capture_log_path(
+                    &session,
+                    &id,
+                    &root.join("private-secret").to_string_lossy()
+                )
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            fs::remove_file(&owned).await.unwrap();
+            let outside = root.join("unrelated-file");
+            fs::write(&outside, b"unrelated").await.unwrap();
+            std::os::unix::fs::symlink(&outside, &owned).unwrap();
+            assert!(
+                client
+                    .capture_log_path(&session, &id, &owned.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(&outside).await.unwrap(), b"unrelated");
+        }
+        fs::remove_dir_all(root).await.unwrap();
     }
 }

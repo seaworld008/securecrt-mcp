@@ -31,6 +31,7 @@ use tokio::{
 use uuid::Uuid;
 
 mod exec;
+mod security;
 use exec::run_exec;
 
 const MAX_OUTPUT: usize = 1_048_576;
@@ -58,7 +59,7 @@ pub enum ConnectorMode {
 #[serde(deny_unknown_fields)]
 pub struct ConnectorOpenParams {
     pub backend: ConnectorBackend,
-    /// OpenSSH Host alias or destination. Never a tab index.
+    /// Desktop: use the exact target returned by connector_list. OpenSSH: SSH alias or destination. Never a tab index.
     pub target: String,
     pub config_path: Option<String>,
     pub mode: ConnectorMode,
@@ -69,6 +70,7 @@ pub struct ConnectorOpenParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorSessionParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
 }
 
@@ -77,6 +79,10 @@ pub struct ConnectorSessionParams {
 pub struct ConnectorStatusParams {
     pub session_id: Option<String>,
     pub command_id: Option<String>,
+    /// Retrieve the original command receipt in this process without resending.
+    pub operation_id: Option<String>,
+    /// Optional disambiguation when looking up an operation_id shared by multiple backends.
+    pub backend: Option<ConnectorBackend>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -100,17 +106,34 @@ pub struct ConnectorInterruptParams {
 #[serde(deny_unknown_fields)]
 pub struct ConnectorScreenParams {
     pub session_id: String,
+    /// Return only context and a fresh recovery token, omitting screen history.
+    pub context_only: Option<bool>,
+    /// Return trailing lines (1..200), excluding blank screen padding below the cursor.
+    pub tail_lines: Option<usize>,
+    /// UTF-8 byte limit for returned screen text (4..65536).
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorRestorePromptParams {
+    pub session_id: String,
+    pub confirmed_idle: bool,
+    pub screen_token: String,
+    pub expected_prompt: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorHeartbeatParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorExecParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
     pub command: String,
     /// Screen-backed capture mode. OpenSSH exec always uses its marker mode.
@@ -121,6 +144,9 @@ pub struct ConnectorExecParams {
     pub timeout_ms: Option<u64>,
     pub wait_ms: Option<u64>,
     pub max_bytes: Option<usize>,
+    /// Opt-in Windows SecureCRT/Xshell POSIX acceleration. A private temporary log
+    /// contains command echo and output; existing session logging is preserved.
+    pub prefer_native_log: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -151,6 +177,7 @@ pub struct ConnectorResizeParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorBatchParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
     pub commands: Vec<String>,
     /// Stable caller identity for retrying the same batch without replaying
@@ -160,6 +187,9 @@ pub struct ConnectorBatchParams {
     /// outcomes always stop the batch.
     pub on_error: Option<String>,
     pub timeout_ms: Option<u64>,
+    /// Explicit native-log preference for this batch; Windows SecureCRT/Xshell
+    /// POSIX only. Includes command echo/output on local disk; defaults off.
+    pub prefer_native_log: Option<bool>,
 }
 
 struct RingBuffer {
@@ -276,16 +306,22 @@ struct ExecOutcome {
     native_read_count: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ConnectorManager {
     sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     commands: Arc<Mutex<HashMap<String, CommandRecord>>>,
     operations: Arc<Mutex<HashMap<String, (String, String)>>>,
+    guard: security::DispatchGuard,
 }
 
 impl ConnectorManager {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(policy: crate::policy::PolicyEngine, audit: crate::audit::AuditLog) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            commands: Arc::new(Mutex::new(HashMap::new())),
+            operations: Arc::new(Mutex::new(HashMap::new())),
+            guard: security::DispatchGuard::new(policy, audit),
+        }
     }
 
     pub async fn list(&self) -> Result<Value> {
@@ -363,21 +399,12 @@ impl ConnectorManager {
     }
 
     pub async fn exec(&self, p: ConnectorExecParams) -> Result<Value> {
+        Self::require_open(&p.session_id)?;
         validate_command(&p.command)?;
         let max = p.max_bytes.unwrap_or(16_384);
         ensure!((4..=MAX_PAGE).contains(&max), "invalid max_bytes");
         let timeout_ms = p.timeout_ms.unwrap_or(30_000);
         ensure!((100..=600_000).contains(&timeout_ms), "invalid timeout_ms");
-        let session = self.session(&p.session_id).await?;
-        let SessionTransport::Exec(transport) = &session.transport else {
-            return Err(anyhow!(
-                "connector session is PTY mode; use connector_stream_*"
-            ));
-        };
-        ensure!(
-            !transport.unresolved.load(Ordering::SeqCst),
-            "session unresolved; inspect or close and reopen before sending"
-        );
         let operation_id = p.operation_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         ensure!(
             !operation_id.is_empty()
@@ -393,28 +420,41 @@ impl ConnectorManager {
             timeout_ms
         ]))?);
         let command_id = Uuid::new_v4().to_string();
-        let existing_command = {
+        let transport = {
             let mut operations = self.operations.lock().await;
             if let Some((old, old_fingerprint)) = operations.get(&operation_id) {
                 ensure!(
                     old_fingerprint == &fingerprint,
                     "operation_id conflict; nothing sent"
                 );
-                Some(old.clone())
-            } else {
-                ensure!(
-                    operations.len() < MAX_OPERATIONS,
-                    "operation ledger limit; finish and inspect work before restarting"
-                );
-                operations.insert(operation_id.clone(), (command_id.clone(), fingerprint));
-                None
+                let old = old.clone();
+                drop(operations);
+                return self.command_status(&old).await;
             }
+            ensure!(
+                operations.len() < MAX_OPERATIONS,
+                "operation ledger limit; finish and inspect work before restarting"
+            );
+            let session = self.session(&p.session_id).await?;
+            let SessionTransport::Exec(transport) = &session.transport else {
+                return Err(anyhow!(
+                    "connector session is PTY mode; use connector_stream_*"
+                ));
+            };
+            ensure!(
+                !transport.unresolved.load(Ordering::SeqCst),
+                "session unresolved; inspect or close and reopen before sending"
+            );
+            // A repeat only retrieves its original receipt. Audit and reserve
+            // exactly one new dispatch while holding the operation gate.
+            self.guard
+                .command(&p.session_id, &command_id, &p.command)
+                .await?;
+            operations.insert(operation_id.clone(), (command_id.clone(), fingerprint));
+            transport.clone()
         };
-        if let Some(existing_command) = existing_command {
-            return self.command_status(&existing_command).await;
-        }
         let created = Instant::now();
-        let outcome = run_exec(transport, &p.command, timeout_ms).await;
+        let outcome = run_exec(&transport, &p.command, timeout_ms).await;
         let output_bytes = outcome.output.len();
         let record = CommandRecord {
             session_id: p.session_id,
@@ -451,6 +491,7 @@ impl ConnectorManager {
     }
 
     pub async fn batch(&self, p: ConnectorBatchParams) -> Result<Value> {
+        Self::require_open(&p.session_id)?;
         ensure!(
             !p.commands.is_empty() && p.commands.len() <= 20,
             "batch needs 1..20 commands"
@@ -460,6 +501,15 @@ impl ConnectorManager {
             ["stop", "continue"].contains(&on_error),
             "on_error must be stop or continue"
         );
+        for command in &p.commands {
+            validate_command(command)?;
+            let decision = self.guard.policy.classify_command(command);
+            ensure!(
+                decision.decision == crate::policy::Decision::Allow,
+                "{}",
+                decision.reason
+            );
+        }
         let batch_id = p
             .operation_id
             .clone()
@@ -482,6 +532,7 @@ impl ConnectorManager {
                     timeout_ms: p.timeout_ms,
                     wait_ms: None,
                     max_bytes: Some(1024),
+                    prefer_native_log: p.prefer_native_log,
                 })
                 .await
             {
@@ -533,12 +584,12 @@ impl ConnectorManager {
         Ok(command_value(id, record))
     }
 
-    pub async fn status_any(&self, p: ConnectorStatusParams) -> Result<Value> {
-        match (p.session_id, p.command_id) {
-            (Some(session_id), None) => self.status(ConnectorSessionParams { session_id }).await,
-            (None, Some(command_id)) => self.command_status(&command_id).await,
-            _ => Err(anyhow!("provide exactly one of session_id or command_id")),
-        }
+    pub async fn operation_command(&self, operation: &str) -> Option<String> {
+        self.operations
+            .lock()
+            .await
+            .get(operation)
+            .map(|(id, _)| id.clone())
     }
 
     pub async fn stream_read(&self, p: ConnectorReadParams) -> Result<Value> {
@@ -582,6 +633,7 @@ impl ConnectorManager {
 
     pub async fn write(&self, p: ConnectorWriteParams) -> Result<Value> {
         validate_text(&p.text)?;
+        self.guard.raw(&p.session_id, &p.text).await?;
         let session = self.session(&p.session_id).await?;
         let SessionTransport::Pty(transport) = &session.transport else {
             return Err(anyhow!("connector_write requires a PTY session"));
@@ -626,6 +678,7 @@ impl ConnectorManager {
     }
 
     pub async fn interrupt(&self, p: ConnectorSessionParams) -> Result<Value> {
+        self.guard.interrupt(&p.session_id).await?;
         let session = self.session(&p.session_id).await?;
         match &session.transport {
             SessionTransport::Pty(transport) => {
@@ -667,13 +720,22 @@ impl ConnectorManager {
         )
     }
 
+    fn require_open(id: &str) -> Result<()> {
+        ensure!(
+            id.starts_with("openssh/"),
+            "attachment_required: pass a desktop discovery target to connector_open, then use its returned session_id"
+        );
+        Ok(())
+    }
+
     pub async fn close(&self, p: ConnectorSessionParams) -> Result<Value> {
+        Self::require_open(&p.session_id)?;
         let session = self
             .sessions
             .lock()
             .await
             .remove(&p.session_id)
-            .context("unknown connector session")?;
+            .context("unknown connector session: use the session_id from connector_open")?;
         match &session.transport {
             SessionTransport::Exec(transport) => {
                 let _ = transport.child.lock().await.kill().await;
@@ -721,12 +783,13 @@ impl ConnectorManager {
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Session>> {
+        Self::require_open(id)?;
         self.sessions
             .lock()
             .await
             .get(id)
             .cloned()
-            .context("unknown connector session")
+            .context("unknown connector session: use the session_id from connector_open")
     }
 
     async fn read_once(&self, id: &str, cursor: u64, max: usize) -> Result<Value> {
@@ -829,6 +892,15 @@ fn spawn_pty(
         pixel_height: 0,
     })?;
     let mut command = CommandBuilder::new("ssh");
+    #[cfg(windows)]
+    {
+        // Match exec's inherited client environment instead of letting the
+        // terminal library's registry refresh replace explicit client values.
+        command.env_clear();
+        for (key, value) in std::env::vars_os() {
+            command.env(key, value);
+        }
+    }
     if let Some(path) = config_path {
         command.arg("-F");
         command.arg(path);
