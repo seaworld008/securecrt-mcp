@@ -241,6 +241,73 @@ check(
       assert.throws(() => ctx.mcpParse(text));
   },
 );
+check("SecureCRT: sibling close and reorder retain the connected native object, not its slot", () => {
+  const f = fixture("securecrt");
+  const [first, second] = f.call("list_sessions").result.sessions;
+  const aid = f.call("attach", { session: second.id }).result.attachment_id;
+  const original = f.tabs[1];
+  f.tabs.reverse();
+  f.tabs.forEach((tab, i) => { tab.Index = i + 1; });
+  now += 250;
+  assert.equal(f.call("heartbeat", { attachment_id: aid }).ok, true);
+  const moved = f.call("list_sessions").result.sessions;
+  assert.deepEqual(Array.from(moved, s => s.id), [second.id, first.id]);
+  assert.equal(moved[0].index, 1);
+  f.tabs.pop().Session.Connected = false;
+  now += 250;
+  assert.equal(f.call("list_sessions").result.sessions[0].id, second.id);
+  assert.equal(f.adapter.sessions[second.id].tab, original);
+  assert.equal(f.call("read_screen", { session: first.id }).ok, false);
+  assert.equal(f.state.sends.length, 0);
+});
+
+check("SecureCRT: identical captions and endpoints never transfer an attachment to another tab", () => {
+  const f = fixture("securecrt");
+  f.tabs[1].Caption = f.tabs[0].Caption;
+  f.tabs[1].Session.Config = f.tabs[0].Session.Config;
+  const [a, b] = f.call("list_sessions").result.sessions;
+  const aid = f.call("attach", { session: b.id }).result.attachment_id;
+  const closed = f.tabs.shift();
+  closed.Session.Connected = false;
+  f.tabs[0].Index = 1;
+  assert.equal(f.call("list_sessions").result.sessions[0].id, b.id);
+  assert.notEqual(a.id, b.id);
+  assert.equal(f.call("read_screen", { session: a.id }).ok, false);
+  f.tabs[0].Session.Config = { GetOption() { return "changed"; } };
+  assert.equal(f.call("heartbeat", { attachment_id: aid }).ok, false);
+  assert.equal(f.state.sends.length, 0);
+});
+
+check("SecureCRT: read budget accounts for each new line once, including Unicode", () => {
+  const f = fixture("securecrt");
+  const session = f.call("list_sessions").result.sessions[0].id;
+  const aid = f.call("attach", { session }).result.attachment_id;
+  const cid = "linear-drain";
+  f.call("prepare_and_begin", { attachment_id: aid, capture_id: cid, runtime_ms: 10000,
+    text: "printf harmless", completion_marker: "END" });
+  const rows = Array.from({length: 120}, (_, i) => "中文😀".repeat(14) + i);
+  rows.push("END not-an-exit", "END 7");
+  f.screens.A.queue = rows.slice();
+  const size = ctx.mcpSize;
+  let matchReads = 0, matchIndex = 0;
+  Object.defineProperty(f.screens.A, "MatchIndex", {
+    get() { matchReads++; return matchIndex; },
+    set(index) { matchIndex = index; }
+  });
+  let scanned = 0, text = "";
+  ctx.mcpSize = value => { scanned += value.length; return size(value); };
+  try {
+    for (let n = 0; n < 5 && !text.endsWith("END 7\n"); n++) {
+      const res = f.call("poll_bulk", { capture_id: cid, max_reads: 128 });
+      assert(res.ok);
+      text += res.result.text;
+    }
+  } finally { ctx.mcpSize = size; }
+  assert.equal(text, rows.join("\n") + "\n");
+  assert.equal(matchReads, 2, "only potential end markers need a second SDK call here");
+  assert(scanned < text.length * 6, "re-encoding every accumulated prefix is quadratic");
+});
+
 for (const backend of ["securecrt", "xshell"]) {
   check(
     backend +

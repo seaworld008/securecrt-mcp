@@ -59,7 +59,7 @@ pub enum ConnectorMode {
 #[serde(deny_unknown_fields)]
 pub struct ConnectorOpenParams {
     pub backend: ConnectorBackend,
-    /// OpenSSH Host alias or destination. Never a tab index.
+    /// Desktop: use the exact target returned by connector_list. OpenSSH: SSH alias or destination. Never a tab index.
     pub target: String,
     pub config_path: Option<String>,
     pub mode: ConnectorMode,
@@ -70,6 +70,7 @@ pub struct ConnectorOpenParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorSessionParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
 }
 
@@ -78,6 +79,10 @@ pub struct ConnectorSessionParams {
 pub struct ConnectorStatusParams {
     pub session_id: Option<String>,
     pub command_id: Option<String>,
+    /// Retrieve the original command receipt in this process without resending.
+    pub operation_id: Option<String>,
+    /// Optional disambiguation when looking up an operation_id shared by multiple backends.
+    pub backend: Option<ConnectorBackend>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -103,7 +108,7 @@ pub struct ConnectorScreenParams {
     pub session_id: String,
     /// Return only context and a fresh recovery token, omitting screen history.
     pub context_only: Option<bool>,
-    /// Limit returned screen text to this many trailing lines (1..200).
+    /// Return trailing lines (1..200), excluding blank screen padding below the cursor.
     pub tail_lines: Option<usize>,
     /// UTF-8 byte limit for returned screen text (4..65536).
     pub max_bytes: Option<usize>,
@@ -121,12 +126,14 @@ pub struct ConnectorRestorePromptParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorHeartbeatParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorExecParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
     pub command: String,
     /// Screen-backed capture mode. OpenSSH exec always uses its marker mode.
@@ -170,6 +177,7 @@ pub struct ConnectorResizeParams {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorBatchParams {
+    /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
     pub commands: Vec<String>,
     /// Stable caller identity for retrying the same batch without replaying
@@ -391,6 +399,7 @@ impl ConnectorManager {
     }
 
     pub async fn exec(&self, p: ConnectorExecParams) -> Result<Value> {
+        Self::require_open(&p.session_id)?;
         validate_command(&p.command)?;
         let max = p.max_bytes.unwrap_or(16_384);
         ensure!((4..=MAX_PAGE).contains(&max), "invalid max_bytes");
@@ -482,6 +491,7 @@ impl ConnectorManager {
     }
 
     pub async fn batch(&self, p: ConnectorBatchParams) -> Result<Value> {
+        Self::require_open(&p.session_id)?;
         ensure!(
             !p.commands.is_empty() && p.commands.len() <= 20,
             "batch needs 1..20 commands"
@@ -574,12 +584,12 @@ impl ConnectorManager {
         Ok(command_value(id, record))
     }
 
-    pub async fn status_any(&self, p: ConnectorStatusParams) -> Result<Value> {
-        match (p.session_id, p.command_id) {
-            (Some(session_id), None) => self.status(ConnectorSessionParams { session_id }).await,
-            (None, Some(command_id)) => self.command_status(&command_id).await,
-            _ => Err(anyhow!("provide exactly one of session_id or command_id")),
-        }
+    pub async fn operation_command(&self, operation: &str) -> Option<String> {
+        self.operations
+            .lock()
+            .await
+            .get(operation)
+            .map(|(id, _)| id.clone())
     }
 
     pub async fn stream_read(&self, p: ConnectorReadParams) -> Result<Value> {
@@ -710,13 +720,22 @@ impl ConnectorManager {
         )
     }
 
+    fn require_open(id: &str) -> Result<()> {
+        ensure!(
+            id.starts_with("openssh/"),
+            "attachment_required: pass a desktop discovery target to connector_open, then use its returned session_id"
+        );
+        Ok(())
+    }
+
     pub async fn close(&self, p: ConnectorSessionParams) -> Result<Value> {
+        Self::require_open(&p.session_id)?;
         let session = self
             .sessions
             .lock()
             .await
             .remove(&p.session_id)
-            .context("unknown connector session")?;
+            .context("unknown connector session: use the session_id from connector_open")?;
         match &session.transport {
             SessionTransport::Exec(transport) => {
                 let _ = transport.child.lock().await.kill().await;
@@ -764,12 +783,13 @@ impl ConnectorManager {
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Session>> {
+        Self::require_open(id)?;
         self.sessions
             .lock()
             .await
             .get(id)
             .cloned()
-            .context("unknown connector session")
+            .context("unknown connector session: use the session_id from connector_open")
     }
 
     async fn read_once(&self, id: &str, cursor: u64, max: usize) -> Result<Value> {

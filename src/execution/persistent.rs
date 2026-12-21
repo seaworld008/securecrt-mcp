@@ -3,6 +3,45 @@ use super::*;
 use crate::{fault, terminal::*};
 
 #[derive(Default)]
+struct CaptureStats {
+    commands: usize,
+    elapsed: Vec<u64>,
+    first_output: Vec<u64>,
+    timeouts: usize,
+    truncated: usize,
+}
+
+impl CaptureStats {
+    fn observe(&mut self, job: &Job) {
+        self.commands += 1;
+        if let Some(end) = job.finished {
+            self.elapsed
+                .push(end.duration_since(job.created).as_micros() as u64);
+        }
+        self.first_output.extend(job.first_output_us);
+        self.timeouts += usize::from(job.state == State::TimedOut);
+        self.truncated += usize::from(job.truncated);
+    }
+
+    fn summary(mut self) -> Value {
+        // Nearest rank for the bounded retained sample, never a lifetime SLO.
+        fn distribution(values: &mut [u64]) -> Value {
+            if values.is_empty() {
+                return json!({"count": 0});
+            }
+            values.sort_unstable();
+            let rank = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
+            json!({"count": values.len(), "p50": rank(50), "p95": rank(95)})
+        }
+        json!({
+            "commands": self.commands, "timed_out": self.timeouts, "truncated": self.truncated,
+            "elapsed_us": distribution(&mut self.elapsed),
+            "first_output_us": distribution(&mut self.first_output),
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct TerminalState {
     attachments: HashMap<String, Value>,
     batches: HashMap<String, (String, Value)>,
@@ -62,9 +101,16 @@ impl Engine {
         let session = attachment["session"]
             .as_str()
             .context("attachment has no native session")?;
-        self.bridge
+        self.inspect_screen(session).await
+    }
+
+    pub async fn inspect_screen(&self, session: &str) -> Result<Value> {
+        let mut screen = self
+            .bridge
             .call("read_screen", json!({"session": session}))
-            .await
+            .await?;
+        self.inspect_completion(session, &mut screen).await;
+        Ok(screen)
     }
 
     pub async fn attachment_heartbeat(&self, id: &str) -> Result<Value> {
@@ -125,6 +171,53 @@ impl Engine {
             "expected_prompt": expected_prompt, "confirmed_idle": true}),
             )
             .await
+    }
+
+    /// Local retained receipts only. Do not enumerate tabs, poll native screens,
+    /// renew attachments, or expose arbitrary labels supplied by a bridge.
+    pub async fn desktop_metrics(&self, backend: &str) -> Value {
+        let (attachments, batches) = {
+            let terminal = self.terminal.lock().await;
+            (terminal.attachments.len(), terminal.batches.len())
+        };
+        let registry = self.inner.lock().await;
+        let jobs = &registry.jobs;
+        let count = |state| jobs.values().filter(|job| job.state == state).count();
+        let mut captures = std::collections::BTreeMap::<&str, CaptureStats>::new();
+        for job in jobs.values() {
+            let transport = match job.capture_transport.as_deref() {
+                Some(
+                    name @ ("native_read_string" | "native_raw_log" | "native_session_log"
+                    | "screen"),
+                ) => name,
+                Some(_) => "other",
+                None => "unreported",
+            };
+            captures.entry(transport).or_default().observe(job);
+        }
+        let captures: serde_json::Map<_, _> = captures
+            .into_iter()
+            .map(|(name, stats)| (name.to_owned(), stats.summary()))
+            .collect();
+        json!({
+            "backend": backend, "sessions": attachments, "batches": batches,
+            "commands": jobs.len(), "operations": registry.operations.len(),
+            "completed": count(State::Completed), "unknown": count(State::Unknown),
+            "active": count(State::Starting) + count(State::Running),
+            "timed_out": count(State::TimedOut), "cancelled": count(State::Cancelled),
+            "rejected": count(State::Rejected),
+            "requires_idle_ack": jobs.values().filter(|j| j.requires_idle_ack).count(),
+            "truncated": jobs.values().filter(|j| j.truncated).count(),
+            "late_completions": jobs.values().filter(|j| j.late_exit.is_some()).count(),
+            "retained_output_bytes": jobs.values().map(|j| j.output.len()).sum::<usize>(),
+            "observed_output_bytes": jobs.values().map(|j| j.output_bytes).sum::<usize>(),
+            "poll_calls": jobs.values().map(|j| j.poll_calls).sum::<u64>(),
+            "native_read_count": jobs.values().fold(0u64, |sum, j| sum.saturating_add(j.native_reads)),
+            "elapsed_us": jobs.values().filter_map(|j| j.finished.map(|t| t.duration_since(j.created).as_micros() as u64)).sum::<u64>(),
+            "first_output_us": jobs.values().filter_map(|j| j.first_output_us).sum::<u64>(),
+            "commands_with_output": jobs.values().filter(|j| j.first_output_us.is_some()).count(),
+            "capture_transports": captures, "bridge": self.bridge.metrics(),
+        })
     }
 
     pub async fn attachment_status(&self, id: &str) -> Result<Value> {
@@ -354,7 +447,7 @@ impl Engine {
                 Some(&p.text),
             )
             .await?;
-        self.bridge.call("stream_write",json!({"capture_id":p.command_id,"text":p.text,"append_enter":p.append_enter.unwrap_or(true)})).await
+        self.bridge.call_capture(&session, "stream_write",json!({"capture_id":p.command_id,"text":p.text,"append_enter":p.append_enter.unwrap_or(true)})).await
     }
     pub async fn stream_close(&self, id: &str) -> Result<Value> {
         let session = {

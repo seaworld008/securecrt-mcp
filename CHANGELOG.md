@@ -2,6 +2,14 @@
 
 # Changelog
 
+## [0.5.8] - 2026-12-21
+
+- Keep Windows SecureCRT attachments bound to the original live tab across sibling closure and reorder. Invalidate on observed disconnect or identity drift.
+- Separate discovery targets from execution handles. Look up retained command receipts with an operation ID, and report exact late POSIX markers after explicit screen inspection without clearing recovery interlocks.
+- Count retained work across all connector backends and include bridge deadline failures. Avoid repeated UTF-8 sizing and front-buffer copies during multiline capture.
+- Keep short screen tails anchored at the cursor when unused rows follow it. Full-frame tokens and nonblank suffixes remain intact.
+- Route capture polls and cleanup by their original immutable session. Retire unused Windows file IPC lanes, run discovery probes concurrently, and expose retained latency distributions by capture transport.
+
 ## [0.5.7] - 2026-10-14
 
 - Stop Windows native bridges normally through an explicitly selected, authenticated and idle-confirmed host; keep SSH connections open and avoid the terminal's forced-cancellation warning.

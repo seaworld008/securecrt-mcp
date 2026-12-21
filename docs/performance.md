@@ -2,6 +2,35 @@
 
 # Performance methodology and native limits
 
+## Reading current connector metrics
+
+`connector_metrics` is a local snapshot. Its top-level counts cover all loaded
+backends. For a useful latency comparison, use the same terminal, capture path,
+workload, output budget and retention window.
+
+| Field under `backends.securecrt` or `backends.xshell` | Interpretation |
+| --- | --- |
+| `sessions`, `commands`, `operations` | Local attachment handles, retained jobs and operation-ledger entries. These have different lifetimes. |
+| `capture_transports.<name>.elapsed_us` | Nearest-rank p50 and p95 in microseconds for retained finished jobs on this path, including failures. |
+| `capture_transports.<name>.first_output_us` | Time from job creation to first observed output, only for jobs with output. The count can differ from the elapsed sample. |
+| `timed_out`, `truncated`, `requires_idle_ack`, `late_completions` | Distinct conditions which may overlap. A late marker never clears an interlock. |
+| `poll_calls`, `native_read_count` | Bridge polls and reported SDK reads. A single poll can contain multiple reads. An adapter that omits the read count contributes zero. |
+| `bridge.bridge_rpc_calls`, `bridge.bridge_rpc_failures`, `bridge.bridge_rpc_timeouts` | Process counters for bridge calls, failures and RPC deadline expirations, including shorter discovery deadlines. Capture timeouts are counted separately. |
+
+A distribution with no samples has only `count=0`. The default desktop cache
+holds up to 32 jobs per backend and evicts eligible entries on submission.
+These are diagnostic samples, not service-level percentiles. Transport names
+are allowlisted, with `other` and `unreported` fallbacks. Inspect `capture_transport`
+on the receipt when an explicitly requested native log falls back before sending.
+
+Windows SecureCRT batches complete rows within the existing read and time limits.
+The bridge accounts for UTF-8 bytes once per new row. For a single newline
+delimiter it avoids a separate native `MatchIndex` read on ordinary nonempty rows.
+Empty reads, prompt matching and possible end markers retain explicit checks.
+An unmatched native wait may consume a partial line. The receipt discloses that
+uncertainty even when the eventual exit code is available. Native logging remains
+opt-in because it records command echo and output on disk.
+
 ## Root causes verified in preview.2
 
 The previous implementation opened a TCP connection for each bridge RPC, read one native delimiter per poll, slept 5ms after each poll, and serialized all captures with one window-global interlock. Its short-command helper still created a fresh Engine for each standalone CLI process. A parser waited for an entire line and quarantined output exceeding 64 KiB. These were connector costs, not evidence of slow SSH networks.

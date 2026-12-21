@@ -29,7 +29,7 @@ async function run(binary) {
         wait_ms: 10000,
         ...extra,
       });
-    await exec({ operation_id: "original" });
+    const original = await exec({ operation_id: "original" });
     for (let i = 0; i < 12; i++)
       assert.equal(
         (await exec({ operation_id: "cache-" + i })).state,
@@ -47,6 +47,19 @@ async function run(binary) {
         true,
       );
     assert.equal(old.error.data.error_code, "command_not_found");
+    assert.equal(old.error.data.sent, null);
+    for (const [tool, args, code] of [
+      ["connector_get_status", { command_id: original.command_id }, "command_not_found"],
+      ["connector_read", { command_id: original.command_id }, "command_not_found"],
+      ["connector_get_status", { operation_id: "original" }, "operation_not_found"],
+      ["connector_get_batch_status", { batch_id: "securecrt/no-record" }, "batch_not_found"],
+    ]) {
+      const missing = (await m.tool(tool, args, true)).error.data;
+      assert.equal(missing.error_code, code);
+      assert.equal(missing.state, "unknown");
+      assert.equal(missing.sent, null);
+      assert.equal(missing.automatic_retry, false);
+    }
     assert.equal(f.bridge.sent.length, before, "eviction replayed");
     f.bridge.fault = "no-send-evidence";
     const unknown = await exec({});
