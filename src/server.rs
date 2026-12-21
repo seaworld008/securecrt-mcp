@@ -1,7 +1,7 @@
-use crate::execution::Engine;
+use crate::{connector::ConnectorBackend, execution::Engine};
 use rmcp::{ErrorData as McpError, handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Value, json};
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 
 mod protocol;
 
@@ -13,6 +13,55 @@ pub struct SecureCrtServer {
 impl SecureCrtServer {
     pub fn new(engine: Engine, xshell: Option<Engine>) -> Self {
         Self { engine, xshell }
+    }
+
+    async fn operation_status(
+        &self,
+        operation: &str,
+        backend: Option<ConnectorBackend>,
+    ) -> anyhow::Result<Value> {
+        let mut matches = Vec::new();
+        for (name, engine) in [
+            (ConnectorBackend::Securecrt, Some(&self.engine)),
+            (ConnectorBackend::Xshell, self.xshell.as_ref()),
+            (ConnectorBackend::Openssh, None),
+        ] {
+            if backend.is_some_and(|b| b != name) {
+                continue;
+            }
+            let id = match engine {
+                Some(engine) => engine.operation_command(operation).await,
+                None if name == ConnectorBackend::Openssh => {
+                    self.engine.connectors.operation_command(operation).await
+                }
+                _ => None,
+            };
+            if let Some(id) = id {
+                matches.push((name, engine, id));
+            }
+        }
+        let [(name, engine, id)] = matches.as_slice() else {
+            return Err(crate::fault::BridgeFault {
+                message: if matches.is_empty() {
+                    "unknown/expired operation_id in this process; never infer non-execution"
+                } else {
+                    "ambiguous operation_id: specify backend or use command_id"
+                }
+                .into(),
+                sent: None,
+            }
+            .into());
+        };
+        let mut receipt = match engine {
+            Some(engine) => engine.status(id).await,
+            None => self.engine.connectors.command_status(id).await,
+        }
+        .map_err(|_| crate::fault::BridgeFault {
+            message: "unknown/expired operation_id receipt; never infer non-execution".into(),
+            sent: None,
+        })?;
+        receipt["backend"] = json!(name);
+        Ok(receipt)
     }
 
     async fn command_engine(&self, id: &str) -> &Engine {
@@ -33,6 +82,20 @@ fn result(value: anyhow::Result<Value>) -> Result<rmcp::model::CallToolResult, M
 fn project_screen(mut value: Value, p: &crate::connector::ConnectorScreenParams) -> Value {
     let text = value["text"].as_str().unwrap_or("");
     let original_bytes = text.len();
+    // Get2 reads the full screen, including unused rows below the cursor.
+    // Preserve a real blank input row, full-frame recovery and any nonblank
+    // suffix (e.g. a full-screen application with the cursor in the middle).
+    let text = if p.tail_lines.is_some() || p.max_bytes.is_some() {
+        value["cursor_row"]
+            .as_u64()
+            .zip(value["rows"].as_u64())
+            .filter(|&(cursor, rows)| cursor > 0 && cursor < rows)
+            .and_then(|(cursor, _)| text.match_indices('\n').nth(cursor as usize - 1))
+            .filter(|&(at, _)| text[at..].trim_matches([' ', '\t', '\r', '\n']).is_empty())
+            .map_or(text, |(at, _)| text[..at].trim_end_matches('\r'))
+    } else {
+        text
+    };
     let mut start = 0;
     if p.context_only == Some(true) {
         start = text.len();
@@ -48,12 +111,22 @@ fn project_screen(mut value: Value, p: &crate::connector::ConnectorScreenParams)
         start += 1;
     }
     let projected = text[start..].to_owned();
+    let omitted = original_bytes - projected.len();
     value["text"] = json!(projected);
-    value["screen_text_omitted_bytes"] = json!(start);
+    value["screen_text_omitted_bytes"] = json!(omitted);
     value["screen_text_total_bytes"] = json!(original_bytes);
-    value["screen_text_truncated"] = json!(start > 0);
+    value["screen_text_truncated"] = json!(omitted > 0);
     value["screen_token_scope"] = json!("full_native_frame");
     value
+}
+
+fn desktop_target(session: &mut Value, backend: &str) {
+    session["backend"] = json!(backend);
+    session["target"] = session["id"].clone();
+    session["handle_kind"] = json!("discovery");
+    session["requires_open"] = json!(true);
+    // Keep the historical alias for readers that inspect screens by discovery ID.
+    session["session_id"] = session["id"].clone();
 }
 
 fn native_terminal_capabilities(native: &Value) -> Value {
@@ -87,20 +160,26 @@ fn namespace_batch(mut value: Value, backend: &str) -> anyhow::Result<Value> {
 #[tool_router]
 impl SecureCrtServer {
     #[tool(
-        description = "List currently available sessions from every configured connector backend. IDs are opaque and backend-bound; capabilities describe which operations are valid for each session.",
+        description = "List sessions. For SecureCRT/Xshell, pass the selected target to connector_open before executing. The discovery ID is NOT an execution handle.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn connector_list(&self) -> Result<rmcp::model::CallToolResult, McpError> {
-        let securecrt = match timeout(
-            Duration::from_millis(250),
-            self.engine.bridge.call("list_sessions", json!({})),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("SecureCRT session probe timed out")),
-        };
-        let openssh = self.engine.connectors.list().await;
+        // Independent read-only probes share wall time, never a terminal lane.
+        // Keep the larger Xshell budget for cold multi-process discovery.
+        let (securecrt, xshell, openssh) = tokio::join!(
+            self.engine
+                .bridge
+                .probe_sessions(Duration::from_millis(250)),
+            async {
+                match &self.xshell {
+                    Some(engine) => {
+                        Some(engine.bridge.probe_sessions(Duration::from_secs(3)).await)
+                    }
+                    None => None,
+                }
+            },
+            self.engine.connectors.list(),
+        );
         result(
             async {
                 let openssh = openssh?;
@@ -118,8 +197,7 @@ impl SecureCrtServer {
                             .unwrap_or_default()
                             .into_iter()
                             .map(|mut session| {
-                                session["backend"] = json!("securecrt");
-                                session["session_id"] = session["id"].clone();
+                                desktop_target(&mut session, "securecrt");
                                 session["capabilities"] = native_terminal_capabilities(&session["capabilities"]);
                                 session
                             })
@@ -127,17 +205,9 @@ impl SecureCrtServer {
                     }
                     Err(error) => response["securecrt_error"] = json!(error.to_string()),
                 }
-                if let Some(xshell) = &self.xshell {
-                    match timeout(
-                        // Xshell fans out to every live process. The calls are
-                        // concurrent, but Windows file polling and a cold
-                        // Xshell script can still need more than one second.
-                        Duration::from_millis(3000),
-                        xshell.bridge.call("list_sessions", json!({})),
-                    )
-                    .await
-                    {
-                        Ok(Ok(value)) => {
+                if let Some(probe) = xshell {
+                    match probe {
+                        Ok(value) => {
                             response["xshell"] = value["sessions"].clone();
                             response["xshell_enumeration"] = value["enumeration"].clone();
                             if value.get("discovery").is_some() {
@@ -145,15 +215,14 @@ impl SecureCrtServer {
                             }
                             if let Some(sessions) = response["xshell"].as_array_mut() {
                                 for session in sessions {
-                                    session["backend"] = json!("xshell");
+                                    desktop_target(session, "xshell");
                                     let mut capabilities = native_terminal_capabilities(&session["capabilities"]);
                                     capabilities.as_array_mut().unwrap().push(json!("named_session_discovery"));
                                     session["capabilities"] = capabilities;
                                 }
                             }
                         }
-                        Ok(Err(error)) => response["xshell_error"] = json!(error.to_string()),
-                        Err(_) => response["xshell_error"] = json!("Xshell session probe timed out"),
+                        Err(error) => response["xshell_error"] = json!(error.to_string()),
                     }
                 } else {
                     response["xshell_error"] = json!("Xshell bridge is not configured; run init and start securecrt-mcp-xshell.js inside Xshell");
@@ -165,7 +234,7 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Open an explicit persistent OpenSSH command or PTY session, or bind an existing SecureCRT command session. Uses the user's ssh_config, Agent and known_hosts for OpenSSH; never stores credentials.",
+        description = "Open an explicit persistent OpenSSH command or PTY session, or bind an existing SecureCRT or Xshell command session. Uses the user's ssh_config, Agent and known_hosts for OpenSSH; never stores credentials.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn connector_open(
@@ -203,6 +272,8 @@ impl SecureCrtServer {
                     } else {
                         attachment
                     };
+                    value["handle_kind"] = json!("attachment");
+                    value["requires_open"] = json!(false);
                     value["attachment_id"] = json!(attachment);
                     value["session_id"] = json!(format!("xshell/{attachment}"));
                     value["backend"] = json!("xshell");
@@ -229,6 +300,8 @@ impl SecureCrtServer {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
+                    value["handle_kind"] = json!("attachment");
+                    value["requires_open"] = json!(false);
                     value["session_id"] = json!(format!("securecrt/{attachment}"));
                     value["backend"] = json!("securecrt");
                     value
@@ -239,7 +312,7 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Execute one command on a persistent OpenSSH exec session. The SSH handshake is reused; output is bounded and cursor-paginated. Unknown outcomes are never replayed.",
+        description = "Execute once on a bound SecureCRT, Xshell or OpenSSH exec session. Use the session_id from connector_open. For long commands use a short wait_ms and a sufficient timeout_ms, then poll connector_get_status. Never replay an unknown outcome.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -293,7 +366,7 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Execute a sequential batch on a persistent OpenSSH exec session. Commands stop at the first unknown or failed result.",
+        description = "Run up to 20 sequential commands on a bound SecureCRT, Xshell or OpenSSH session. Desktop batches return a batch_id for connector_get_batch_status. Unknown outcomes always stop the batch.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -347,7 +420,7 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Read progress and results for a SecureCRT connector batch. This only reads the existing batch and never sends or retries commands.",
+        description = "Read progress and results for a SecureCRT or Xshell batch. This only reads the existing batch and never sends or retries commands.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn connector_get_batch_status(
@@ -405,7 +478,7 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Read the current screen context for a screen-backed connector session. Returns the fresh token required for a later acknowledgement or guarded command.",
+        description = "Inspect a desktop screen. A matching late POSIX marker may add late_completion evidence, never an automatic acknowledgement. Returns a fresh token for guarded recovery.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn connector_read_screen(
@@ -427,13 +500,7 @@ impl SecureCrtServer {
         if let Some(attachment) = p.session_id.strip_prefix("securecrt/") {
             return result(self.engine.attachment_screen(attachment).await.map(project));
         }
-        result(
-            self.engine
-                .bridge
-                .call("read_screen", json!({"session": p.session_id}))
-                .await
-                .map(project),
-        )
+        result(self.engine.inspect_screen(&p.session_id).await.map(project))
     }
 
     #[tool(
@@ -469,16 +536,24 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Get a connector session or command status. Provide exactly one session_id or command_id.",
+        description = "Get status by exactly one session_id, command_id or command operation_id. Optional backend disambiguates operation_id. No command is resent. Inspect connector_read_screen for late completion evidence.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn connector_get_status(
         &self,
         Parameters(p): Parameters<crate::connector::ConnectorStatusParams>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        if p.session_id.is_some() == p.command_id.is_some() {
+        if let Some(operation) = &p.operation_id {
+            if p.session_id.is_some() || p.command_id.is_some() || operation.is_empty() {
+                return result(Err(anyhow::anyhow!(
+                    "invalid selector: provide exactly one of session_id, command_id or operation_id"
+                )));
+            }
+            return result(self.operation_status(operation, p.backend).await);
+        }
+        if p.backend.is_some() || p.session_id.is_some() == p.command_id.is_some() {
             return result(Err(anyhow::anyhow!(
-                "provide exactly one of session_id or command_id"
+                "invalid selector: provide one ID; backend is only for operation_id"
             )));
         }
         if let Some(session_id) = p.session_id.as_deref() {
@@ -496,18 +571,24 @@ impl SecureCrtServer {
                 return result(self.engine.attachment_status(attachment).await);
             }
         }
-        match self.engine.connectors.status_any(p.clone()).await {
-            Ok(value) => result(Ok(value)),
-            Err(_) => result(match p.command_id {
-                Some(command_id) => {
-                    self.command_engine(&command_id)
-                        .await
-                        .status(&command_id)
-                        .await
-                }
-                None => Err(anyhow::anyhow!("SecureCRT status requires command_id")),
-            }),
+        if let Some(session_id) = p.session_id {
+            return result(
+                self.engine
+                    .connectors
+                    .status(crate::connector::ConnectorSessionParams { session_id })
+                    .await,
+            );
         }
+        let command_id = p.command_id.expect("validated command selector");
+        if let Ok(status) = self.engine.connectors.command_status(&command_id).await {
+            return result(Ok(status));
+        }
+        result(
+            self.command_engine(&command_id)
+                .await
+                .status(&command_id)
+                .await,
+        )
     }
 
     #[tool(
@@ -700,10 +781,81 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Report connector session and command counts for the local process.",
+        description = "Report local counts across backends and per-backend retained receipts, capture and bridge metrics. Desktop sessions count cached attachments, not live tabs. Does not contact terminals.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn connector_metrics(&self) -> Result<rmcp::model::CallToolResult, McpError> {
-        result(self.engine.connectors.metrics().await)
+        result(
+            async {
+                let mut backends = json!({
+                    "openssh": self.engine.connectors.metrics().await?,
+                    "securecrt": self.engine.desktop_metrics("securecrt").await,
+                });
+                if let Some(xshell) = &self.xshell {
+                    backends["xshell"] = xshell.desktop_metrics("xshell").await;
+                }
+                let mut totals = json!({
+                    "backend": "all", "persistent": true,
+                    "scope": "local_retained_commands_and_handles",
+                });
+                for key in [
+                    "sessions",
+                    "commands",
+                    "completed",
+                    "unknown",
+                    "retained_output_bytes",
+                    "native_read_count",
+                ] {
+                    let sum = backends
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .filter_map(|entry| entry[key].as_u64())
+                        .fold(0u64, u64::saturating_add);
+                    totals[key] = json!(sum);
+                }
+                totals["backends"] = backends;
+                Ok(totals)
+            }
+            .await,
+        )
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+    use crate::connector::ConnectorScreenParams;
+
+    #[test]
+    fn bounded_tail_keeps_the_prompt_and_preserves_the_full_frame_token() {
+        let frame = json!({"session": "test", "cursor_row": 3, "rows": 6,
+            "text": "older\r\n中文\r\nready$\r\n   \r\n\r\n", "screen_token": "original"});
+        let mut params = ConnectorScreenParams {
+            session_id: "test".into(),
+            tail_lines: Some(2),
+            max_bytes: None,
+            context_only: None,
+        };
+        let view = project_screen(frame.clone(), &params);
+        assert_eq!(view["text"], "中文\r\nready$");
+        assert_eq!(view["screen_token"], "original");
+        assert_eq!(
+            view["screen_text_omitted_bytes"],
+            "older\r\n\r\n   \r\n\r\n".len()
+        );
+        params.tail_lines = None;
+        params.max_bytes = Some(10);
+        assert_eq!(project_screen(frame.clone(), &params)["text"], "\r\nready$");
+        params.max_bytes = None;
+        assert_eq!(
+            project_screen(frame.clone(), &params)["text"],
+            frame["text"]
+        );
+        params.tail_lines = Some(1);
+        let body = json!({"cursor_row":1,"rows":3,"text":"line\n\nimportant"});
+        assert_eq!(project_screen(body, &params)["text"], "important");
+        let blank = json!({"cursor_row":2,"rows":4,"text":"previous\n\n\n"});
+        assert_eq!(project_screen(blank, &params)["text"], "");
     }
 }

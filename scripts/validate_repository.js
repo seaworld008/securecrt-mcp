@@ -63,6 +63,12 @@ function run() {
     version(),
   );
   assert.equal(source.match(/^PROTOCOL_VERSION\s*=\s*(\d+)/m)[1], "2");
+  const windows = readFile(path.join(root, "bridge/windows_bridge.js"));
+  assert.equal(
+    windows.match(/^var MCP_WINDOWS_VERSION\s*=\s*["']([^"']+)["']/m)[1],
+    version(),
+    "Windows adapter version drift",
+  );
   assert(
     fs
       .readFileSync(path.join(root, "README.md"))

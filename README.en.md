@@ -49,7 +49,7 @@ Desktop backends suit existing authenticated terminals; OpenSSH suits native str
 
 ### 1. Download and install
 
-Download the package for your system and architecture from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify its accompanying `SHA256SUMS`, and extract the entire archive to a stable directory. The current version is **0.5.7**. Keep the executable, bridge and documentation from the same version.
+Download the package for your system and architecture from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify its accompanying `SHA256SUMS`, and extract the entire archive to a stable directory. The current version is **0.5.8**. Keep the executable, bridge and documentation from the same version.
 
 Windows users can follow [Start here](START-HERE.en.md):
 
@@ -118,7 +118,9 @@ All public tools use the `connector_*` namespace. Discover and bind an explicit 
 | Continuous interaction | `connector_stream_open`, `connector_stream_read`, `connector_stream_write` | OpenSSH PTY; raw input remains subject to client approval |
 | Diagnose and release | `connector_metrics`, `connector_heartbeat`, `connector_close` | Inspect state, maintain attachments and release tool sessions |
 
-Desktop binding example, replacing the target with this discovery's returned ID:
+Bind a desktop `target` from `connector_list`. Use the `session_id` returned by `connector_open` for execution. If a reply is lost, use `connector_get_status` in the original MCP process with the `command_id` or the `operation_id` supplied at dispatch. Inspect the original terminal before any further input. Never replay uncertain work. See [receipts and recovery](docs/agent-usage.en.md).
+
+Replace the target in this desktop example with the current discovery result.
 
 ```json
 {"backend":"securecrt","target":"opaque-target-from-current-list","mode":"exec"}
@@ -156,7 +158,7 @@ SecureCRT's default `ReadString` path still has concurrency constraints when lon
 
 ## Stop, upgrade and troubleshoot
 
-Windows **0.5.7** bridges support normal stop. Confirm there are no active or unresolved commands, open `stop-securecrt.cmd` or `stop-xshell.cmd`, select the intended instance and confirm; enter `0` to cancel. The bridge exits naturally while preserving SSH logins, avoiding SecureCRT's native forced-cancellation `Script Cancelled` notice. The CLI equivalent is `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`; use `--backend xshell` for Xshell.
+Windows **0.5.8** bridges support normal stop. Confirm there are no active or unresolved commands, open `stop-securecrt.cmd` or `stop-xshell.cmd`, select the intended instance and confirm; enter `0` to cancel. The bridge exits naturally while preserving SSH logins, avoiding SecureCRT's native forced-cancellation `Script Cancelled` notice. The CLI equivalent is `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`; use `--backend xshell` for Xshell.
 
 For upgrades, finish or inspect existing work, normally stop the bridge and stop the MCP client, install the matching complete package, load the fixed terminal entry, then reload the client and check. Older bridges without normal stop need one idle cancellation through the native menu; in SecureCRT, return to the original launching tab. Updating files does not reload a running script. Ordinary upgrades retain tokens and policy; do not use `init --force`.
 

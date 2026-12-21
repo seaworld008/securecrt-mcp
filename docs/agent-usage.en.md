@@ -8,7 +8,9 @@ Use public MCP tools named `connector_*`; old `securecrt_*` and `run_command` to
 
 `connector_list` discovers actual targets without authorizing execution. Verify backend, title and the **explicitly authorized test target**. Use the native UI or an observation attachment to inspect the original terminal when idle state is not yet established. Never infer idle from a title or assume every connected tab is a test environment.
 
-Example `connector_open` (replace the target with the current list's opaque ID):
+Desktop discovery returns `handle_kind=discovery` and `requires_open=true`. Pass `target` to `connector_open`. The legacy list fields `id` and `session_id` remain discovery aliases. Execution and batches need the `session_id` returned with `handle_kind=attachment`. A discovery target passed directly to execution returns `attachment_required` before dispatch.
+
+Replace `target` below with the current discovery result.
 
 ```json
 {"backend":"securecrt","target":"opaque-target-from-current-list","mode":"exec"}
@@ -25,6 +27,16 @@ After binding, use `connector_read_screen` with the returned `session_id` to ins
 The values above are placeholders, not reusable live handles/operation IDs. Password prompts, menus, editors, database REPLs and pagers are not POSIX command boundaries. `running` / `starting` means query the original `command_id`, not resend. `wait_ms` is the current wait; `timeout_ms` is the capture budget, not permission to retry remote work.
 
 ## Interpret the receipt
+
+For a slow command, use a short `wait_ms` to obtain its `command_id` and poll `connector_get_status`. Size `timeout_ms` for the expected capture duration. Follow `next_cursor` with `connector_read` until the last page. Never re-execute to read more output.
+
+After a lost first response, look up the original client-supplied `operation_id` in the same MCP process. A retained single-command receipt remains available after detaching.
+
+```json
+{"operation_id":"new-unique-operation-id","backend":"securecrt"}
+```
+
+Supply exactly one of `operation_id`, `command_id` or `session_id`. Only operation lookup accepts an optional `backend`, required for cross-backend collisions. For desktop batches use `connector_get_batch_status` with the original `batch_id`. Eviction or restart may remove a receipt. Missing receipts return `sent=null`. Never infer that it is safe to resend.
 
 | Field | Meaning |
 | --- | --- |
@@ -46,6 +58,8 @@ Within one MCP process, the same operation ID and semantics return the original 
 
 ## Stop and inspect uncertainty
 
+When a POSIX command finishes late, explicitly inspect the original session with `connector_read_screen`. A matching unresolved capture and exactly one complete line with the job's unique end marker and a valid exit status can add `late_completion.exit_code` to that screen and later status receipts. This is secondary evidence only. The original `state`, `exit_code`, capture quality and `requires_idle_ack` remain unchanged. A wrapped, incomplete or scrolled-out marker may be unavailable.
+
 Inspect the original tab and confirm the original foreground command has ended. Only with explicit recovery authorization, get a fresh `connector_read_screen` token and use `connector_acknowledge` with `confirmed_idle=true`, `screen_token` and exact `expected_prompt`. Do not automatically declare idle. Rebind invalid attachments; historical timeout/unknown/cancelled states remain those outcomes.
 
 There is no automatic acknowledgement, Ctrl+C, replay or backend switch. MCP disconnection drains already sent tasks within a bounded budget, without extra input or automatic remote termination. A one-shot CLI is not a long-term pagination cache; use the same MCP process or explicit daemon.
@@ -64,7 +78,9 @@ Then call `connector_restore_prompt` with `session_id`, `confirmed_idle=true`, t
 {"session_id":"returned-session-id","confirmed_idle":true,"screen_token":"fresh-token","expected_prompt":"original exact prompt"}
 ```
 
-Current Windows enumeration leases last 120 seconds, screen tokens 30 seconds and attachments 600 seconds. Valid owner attachments and active polls revalidate the actual retained object and renew its lease; heartbeat never renews screen tokens. Reconnection or changed endpoint/title/index still rejects. Expired attachments require discovery and binding again.
+Current Windows enumeration leases last 120 seconds, screen tokens 30 seconds and attachments 600 seconds. Valid owner attachments and active polls revalidate the actual retained object and renew its lease; heartbeat never renews screen tokens. Windows SecureCRT retains the same native Tab object when moving or closing a sibling changes its index. Observed disconnect, invalid object, endpoint or title change requires rediscovery and explicit verification. Never substitute a new index or a matching title.
+
+With `tail_lines` or `max_bytes`, screen projection skips unused rows below the cursor only if they contain whitespace alone. A blank input row, meaningful suffix and full-frame token survive. `screen_text_omitted_bytes` includes both omitted prefix and padding.
 
 ## Capture, scripts and background work
 

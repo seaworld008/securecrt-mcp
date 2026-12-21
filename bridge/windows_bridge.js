@@ -1,6 +1,6 @@
 // Windows Active Scripting bridge. ES3 only; native APIs stay on the host thread.
 // This module is also exercised with deterministic native API fixtures.
-var MCP_WINDOWS_VERSION = "0.5.7";
+var MCP_WINDOWS_VERSION = "0.5.8";
 function mcpFail(message) { throw String(message); }
 function mcpError(e) { return String(e.description || e.message || e) + (e.number ? " ("+e.number+")" : ""); }
 function mcpNow() { return new Date().getTime(); }
@@ -190,6 +190,19 @@ McpWindowsAdapter.prototype.input=function(entry) {
     mcpFail("unstable_screen: rendering changed during input snapshot; nothing sent");
 };
 McpWindowsAdapter.prototype.sameInput=function(a,b) { return mcpJson(a)==mcpJson(b); };
+// SecureCRT renumbers live Tab objects when a sibling is moved or closed.
+// Keep the native reference, never reacquire an attachment by slot or caption.
+McpWindowsAdapter.prototype.refreshTab=function(entry,checkEndpoint) {
+    if(entry.invalid) return false;
+    try {
+        var index=Number(entry.tab.Index);
+        if(!entry.tab.Session.Connected || index<1 || index%1!==0 || index>Number(this.host.GetTabCount()) ||
+           String(entry.tab.Caption)!=entry.caption ||
+           (checkEndpoint && mcpJson(this.metadata(entry.tab))!=mcpJson(entry.metadata))) entry.invalid=true;
+        if(!entry.invalid) entry.index=index;
+    } catch(error) { entry.invalid=true; }
+    return !entry.invalid;
+};
 McpWindowsAdapter.prototype.session=function(id,retained) {
     mcpString(id,"session",512);var e=this.sessions[id];
     if(e && !retained) for(var aid in this.attachments) if(mcpOwn(this.attachments,aid)) {
@@ -205,10 +218,7 @@ McpWindowsAdapter.prototype.session=function(id,retained) {
         }
         if(!this.host.Session.Connected || mcpJson(this.metadata())!=mcpJson(e.metadata)) { e.invalid=true;mcpFail("stale_session: endpoint changed"); }
     } else {
-        try {
-            if(!e.tab.Session.Connected || Number(e.tab.Index)!=e.index || String(e.tab.Caption)!=e.caption || mcpJson(this.metadata(e.tab))!=mcpJson(e.metadata)) e.invalid=true;
-        } catch(error) { e.invalid=true; }
-        if(e.invalid) mcpFail("stale_session: endpoint changed");
+        if(!this.refreshTab(e,true)) mcpFail("stale_session: endpoint changed");
     }
     e.expires=mcpNow()+120000;return e;
 };
@@ -244,12 +254,10 @@ McpWindowsAdapter.prototype.list=function() {
     var out=[],errors=[],self=this;
     function add(tab,index) {
         var metadata=self.metadata(tab),id=null,key;
-        if(self.backend=="securecrt") { for(key in self.sessions) if(mcpOwn(self.sessions,key)) {
-            var old=self.sessions[key];
-            try {
-                if(!old.invalid && old.index==index && old.tab.Session.Connected && Number(old.tab.Index)==index && String(old.tab.Caption)==old.caption && mcpJson(self.metadata(old.tab))==mcpJson(old.metadata)) { id=key;break; }
-            } catch(error) {}
-        } }
+        if(self.backend=="securecrt") {
+            var held=liveByIndex[index],old=held && self.sessions[held];
+            if(old && old.caption==String(tab.Caption) && mcpJson(old.metadata)==mcpJson(metadata)) id=held;
+        }
         else { for(key in self.sessions) if(mcpOwn(self.sessions,key) && !self.sessions[key].invalid && mcpJson(self.sessions[key].metadata)==mcpJson(metadata)) { id=key;break; } }
         if(!id) id=self.unique("session");
         if(!mcpOwn(self.sessions,id) && mcpCount(self.sessions)>=128) mcpFail("session_limit");
@@ -262,6 +270,13 @@ McpWindowsAdapter.prototype.list=function() {
         out.push(value);
     }
     if(this.backend=="securecrt") {
+        var liveByIndex={};
+        for(var sid in this.sessions) if(mcpOwn(this.sessions,sid)) {
+            var heldEntry=this.sessions[sid];
+            if(!this.refreshTab(heldEntry,true)) continue;
+            if(mcpOwn(liveByIndex,heldEntry.index)) mcpFail("unstable_screen: tab identities changed during enumeration");
+            liveByIndex[heldEntry.index]=sid;
+        }
         this.stage="read crt.GetTabCount";var count=Number(this.host.GetTabCount());this.observedApis["crt.GetTabCount"]=true;
         for(var i=1;i<=count;i++) {
             this.stage="read crt.GetTab("+i+")";var tab=this.host.GetTab(i);this.observedApis["crt.GetTab"]=true;
@@ -552,19 +567,34 @@ McpWindowsAdapter.prototype.poll=function(p) {
     if(c.owner!=this.owner) mcpFail("ownership_conflict");this.session(c.session,true);c.heartbeat=mcpNow();
     var attached=this.attachments[c.aid];if(attached) attached.expires=mcpNow()+600000;
     if(c.logFile) return this.pollNativeLog(c);
+    var readsBefore=this.metrics.native_reads;
     var s=this.screenObject(c.entry),text="",overflow=false,started=mcpNow(),limit=Math.min(256,Math.max(1,p.max_reads || 128)),i;
     if(this.backend=="securecrt") {
         // ReadString returns EMPTY on timeout even after consuming input.
         // Waiting for the final marker loses the BEGIN/body of delayed commands.
         // Drain complete lines in one bounded RPC and disclose unmatched tails.
-        if(!c.pending && !c.markerLineDone) for(i=0;i<limit;i++) {
-            var patterns=p.wait_for?[p.wait_for,"\n"]:["\n"];
-            var line=String(p.wait_for?s.ReadString(p.wait_for,"\n",1):s.ReadString("\n",1)),match=Number(s.MatchIndex);this.metrics.native_reads++;this.observedApis["tab.Screen.ReadString"]=true;
-            if(match>0 && match<=patterns.length) line+=patterns[match-1];
-            else c.incomplete=true;
-            c.pending+=line;
-            if(c.marker && line.replace(/\r?\n$/,"").indexOf(c.marker+" ")==0) c.markerLineDone=true;
-            if(mcpSize(c.pending)>65536 || !match || c.markerLineDone || (p.wait_for && match==1) || mcpNow()-started>=75) break;
+        if(!c.pending && !c.markerLineDone) {
+            var patterns=p.wait_for?[p.wait_for,"\n"]:["\n"],parts=[],bytes=0;
+            for(i=0;i<limit;i++) {
+                var line=String(p.wait_for?s.ReadString(p.wait_for,"\n",1):s.ReadString("\n",1));
+                // With a single delimiter, a non-empty result has matched it:
+                // SecureCRT returns an empty string on timeout. Avoid a second
+                // native dispatch per ordinary line. Verify empty/ambiguous
+                // reads and all candidate completion lines via MatchIndex.
+                var markerLine=c.marker && line.indexOf(c.marker+" ")==0;
+                var match=(!p.wait_for && line.length && !markerLine)?1:Number(s.MatchIndex);
+                this.metrics.native_reads++;this.observedApis["tab.Screen.ReadString"]=true;
+                if(match>0 && match<=patterns.length) line+=patterns[match-1];
+                else c.incomplete=true;
+                // Encoding the growing prefix on every read made this quadratic.
+                parts.push(line);bytes+=mcpSize(line);
+                if(markerLine && match>0) {
+                    var status=line.substr(c.marker.length+1).replace(/\r?\n$/,"");
+                    c.markerLineDone=/^\d{1,3}$/.test(status) && Number(status)<=255;
+                }
+                if(bytes>65536 || !match || c.markerLineDone || (p.wait_for && match==1) || mcpNow()-started>=75) break;
+            }
+            c.pending=parts.join("");
         }
         var end=Math.min(c.pending.length,16384);if(end<c.pending.length && /[\ud800-\udbff]/.test(c.pending.charAt(end-1))) end--;
         text=c.pending.substr(0,end);c.pending=c.pending.substr(end);
@@ -640,7 +670,7 @@ McpWindowsAdapter.prototype.poll=function(p) {
         c.evidenceTail=lines[lines.length-1].slice(-(c.marker.length+16));
     }
     if(text) c.delivered=true;
-    return {text:text,capture_transport:this.backend=="securecrt"?"native_read_string":"screen",overflow:overflow,expired:mcpNow()>=c.until,current_line:p.wait_for?this.input(c.entry).current_line:null,pending_bytes:mcpSize(c.pending),capture_may_be_incomplete:!!(overflow || c.incomplete)};
+    return {text:text,native_reads:this.metrics.native_reads-readsBefore,capture_transport:this.backend=="securecrt"?"native_read_string":"screen",overflow:overflow,expired:mcpNow()>=c.until,current_line:p.wait_for?this.input(c.entry).current_line:null,pending_bytes:mcpSize(c.pending),capture_may_be_incomplete:!!(overflow || c.incomplete)};
 };
 McpWindowsAdapter.prototype.end=function(p) {
     var c=this.captures[p.capture_id];if(!c) {
@@ -728,7 +758,7 @@ McpWindowsAdapter.prototype.maintain=function() {
             var entry=this.sessions[k];
             try {
                 if(this.backend=="securecrt") {
-                    if(!entry.tab.Session.Connected || Number(entry.tab.Index)!=entry.index || String(entry.tab.Caption)!=entry.caption) entry.invalid=true;
+                    this.refreshTab(entry,false);
                 } else if(String(this.host.Session.SessionName)==entry.metadata.session_name && !this.host.Session.Connected) entry.invalid=true;
             } catch(disconnected) { entry.invalid=true; }
         }

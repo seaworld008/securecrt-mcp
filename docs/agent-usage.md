@@ -10,7 +10,9 @@
 
 `connector_list` 发现实际目标，但不授予执行权限。核对后端、标题和**明确获准的测试目标**。尚未确认空闲状态时，通过原生 UI 或观察附件检查原终端。不要凭标题推断空闲，也不要把所有已连接 Tab 当作测试环境。
 
-`connector_open` 示例（将 target 替换为当前列表中的不透明 ID）：
+SecureCRT 和 Xshell 的发现结果带有 `handle_kind=discovery` 和 `requires_open=true`。将 `target` 传给 `connector_open`。列表中的旧 `id` 和 `session_id` 是发现标识的兼容字段。执行与批处理需要 `connector_open` 返回的 `handle_kind=attachment` 对应的 `session_id`。直接拿发现 ID 执行会在发送前返回 `attachment_required`。
+
+下面的 `target` 需要替换为当前列表中的实际值。
 
 ```json
 {"backend":"securecrt","target":"opaque-target-from-current-list","mode":"exec"}
@@ -29,6 +31,16 @@ Mac 执行绑定会选择已核验的原生 Tab 并采样稳定上下文，不�
 <a id="interpret-the-receipt"></a>
 
 ## 理解回执
+
+较慢的任务可以使用短 `wait_ms` 先取回 `command_id`，再用 `connector_get_status` 查询进度。`timeout_ms` 单独控制采集期限，按任务预期时间设置。输出按 `connector_read` 的 `next_cursor` 翻页，直到没有下一页。不要为翻页再次执行命令。
+
+如果首次调用的响应丢失，在同一个 MCP 进程查询原来指定的 `operation_id`。例如，下面的查询可以在解除绑定后找回仍在缓存中的单条命令回执。
+
+```json
+{"operation_id":"new-unique-operation-id","backend":"securecrt"}
+```
+
+`operation_id`、`command_id`、`session_id` 三选一。只有按操作 ID 查询可选填 `backend`，跨后端同名时必须指定。批次使用 `connector_get_batch_status` 和原 `batch_id`。重启或缓存淘汰后可能查不到回执，缺失时 `sent=null`，禁止据此重试。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -52,6 +64,8 @@ Mac 执行绑定会选择已核验的原生 Tab 并采样稳定上下文，不�
 
 ## 遇到不确定结果时停止并检查
 
+当 POSIX 命令超时后才结束，显式调用 `connector_read_screen` 检查原会话。若未解决的采集与本地命令匹配，且完整屏幕中恰有一行含本次精确结束标记和合法退出码，读屏和后续状态回执会附带 `late_completion.exit_code`。这只补充事后证据。原来的 `state`、`exit_code`、采集完整性及 `requires_idle_ack` 仍按当时结果保留。已滚出屏幕、被折行或不完整的标记可能无法识别。
+
 检查原 Tab，确认原前台命令已结束。只有获得明确恢复授权后，才获取新的 `connector_read_screen` token，并用 `confirmed_idle=true`、`screen_token` 和精确的 `expected_prompt` 调用 `connector_acknowledge`。不要自动判定空闲。失效附件需要重新绑定；历史 timeout/unknown/cancelled 结果仍保持原状态。
 
 不会自动确认空闲、发送 Ctrl+C、重放或切换后端。MCP 断开连接后，在有限预算内继续收尾已发送任务，不额外输入，也不自动终止远端工作。一次性 CLI 不是长期分页缓存；应使用同一 MCP 进程或显式 daemon。
@@ -72,7 +86,9 @@ Mac 执行绑定会选择已核验的原生 Tab 并采样稳定上下文，不�
 
 上述参数用于 `connector_restore_prompt`，仅在空白输入行、光标列 1、原宽度未变时发送一次 Enter。密码、分页器、输入中的命令、resize、其他 owner、失效 token、未知前台状态均拒绝。恢复失败会保留互锁，不能再次发送恢复按键；恢复不终止后台任务。已有正常提示符不发送按键。Mac/旧桥接不支持时在发送前拒绝。
 
-当前 Windows 枚举 lease 为 120 秒、screen token 为 30 秒、attachment 为 600 秒；这些是当前实现值。有效 owner attachment 的操作和 capture poll 会重新核实真实对象并续期，heartbeat 不会延长 screen token。重连、端点/标题/索引变化仍拒绝；附件失效需要重新枚举和绑定。
+当前 Windows 枚举 lease 为 120 秒、screen token 为 30 秒、attachment 为 600 秒；这些是当前实现值。有效 owner attachment 的操作和 capture poll 会重新核实真实对象并续期，heartbeat 不会延长 screen token。Windows SecureCRT 通过原生 Tab 对象保持绑定，关闭或移动相邻标签引起的序号变化不影响原会话。检测到断线、原对象失效、端点或标题变化时，必须重新发现并核实目标。不能根据新序号或同名标签恢复执行。
+
+指定 `tail_lines` 或 `max_bytes` 时，读屏会略过光标下方全是空白的屏幕填充行。光标所在的空行、下方实际内容和完整屏幕令牌仍保留。`screen_text_omitted_bytes` 统计省略的前缀和填充。
 
 ## 捕获、脚本和后台工作
 

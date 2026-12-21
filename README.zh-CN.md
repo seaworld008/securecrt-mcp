@@ -49,7 +49,7 @@ MCP 客户端通过一个长生命周期 Rust Engine 复用已认证的桌面终
 
 ### 1. 下载并安装
 
-从 [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest) 下载对应系统与架构的包，核对随附 `SHA256SUMS`，完整解压到稳定目录。当前版本为 **0.5.7**；二进制、桥接和文档应来自同一版本。
+从 [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest) 下载对应系统与架构的包，核对随附 `SHA256SUMS`，完整解压到稳定目录。当前版本为 **0.5.8**；二进制、桥接和文档应来自同一版本。
 
 Windows 用户可直接按[从这里开始](START-HERE.md)操作：
 
@@ -118,7 +118,9 @@ securecrt-mcp doctor --backend openssh
 | 持续交互 | `connector_stream_open`、`connector_stream_read`、`connector_stream_write` | OpenSSH PTY；原始输入需按客户端权限审批 |
 | 诊断与释放 | `connector_metrics`、`connector_heartbeat`、`connector_close` | 查看运行状态、维护附件、释放本工具会话 |
 
-桌面 Tab 绑定示例（替换为本次发现返回的目标）：
+桌面会话用 `connector_list` 返回的 `target` 绑定。执行命令时使用 `connector_open` 返回的 `session_id`。如果等待结束后没有收到回执，在原 MCP 进程调用 `connector_get_status`，传入原 `command_id` 或事先指定的 `operation_id`。结果不明时先检查原终端，切勿重发。详见[回执与恢复](docs/agent-usage.md)。
+
+下面是桌面 Tab 绑定示例，请替换为本次发现的目标。
 
 ```json
 {"backend":"securecrt","target":"opaque-target-from-current-list","mode":"exec"}
@@ -156,7 +158,7 @@ SecureCRT 默认 `ReadString` 路径在同一原生线程上混合长输出与�
 
 ## 停止、升级与排障
 
-Windows **0.5.7** 桥接支持正常停止。确认无运行中或结果未明的命令后，打开 `stop-securecrt.cmd` 或 `stop-xshell.cmd`，选择明确实例并确认；输入 `0` 可取消。桥接自然退出并保留 SSH 登录，可避免 SecureCRT 原生强制取消的 `Script Cancelled` 提示。命令行等价入口为 `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`；Xshell 使用 `--backend xshell`。
+Windows **0.5.8** 桥接支持正常停止。确认无运行中或结果未明的命令后，打开 `stop-securecrt.cmd` 或 `stop-xshell.cmd`，选择明确实例并确认；输入 `0` 可取消。桥接自然退出并保留 SSH 登录，可避免 SecureCRT 原生强制取消的 `Script Cancelled` 提示。命令行等价入口为 `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`；Xshell 使用 `--backend xshell`。
 
 升级时，先完成或核实已有任务，正常停止桥接并停止 MCP 客户端，安装同版本整包，再在终端加载固定入口、重载客户端并检查。旧桥接不支持正常停止时，须在空闲状态通过终端菜单取消一次；SecureCRT 回到最初启动脚本的 Tab 操作。仅更新磁盘文件不会重载脚本。常规升级保留令牌和策略，不使用 `init --force`。
 
