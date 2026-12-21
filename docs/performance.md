@@ -2,6 +2,9 @@
 
 # Performance methodology and native limits
 
+See [Windows SecureCRT 0.5.8 measurements](acceptance/windows-securecrt-0.5.8.md)
+for the local comparison, original budgets and platform limits.
+
 ## Reading current connector metrics
 
 `connector_metrics` is a local snapshot. Its top-level counts cover all loaded

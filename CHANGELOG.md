@@ -4,6 +4,8 @@
 
 ## [0.5.8] - 2026-12-21
 
+[Upgrade and compatibility notes](docs/releases/0.5.8.md) · [Windows measurements](docs/acceptance/windows-securecrt-0.5.8.md)
+
 - Keep Windows SecureCRT attachments bound to the original live tab across sibling closure and reorder. Invalidate on observed disconnect or identity drift.
 - Separate discovery targets from execution handles. Look up retained command receipts with an operation ID, and report exact late POSIX markers after explicit screen inspection without clearing recovery interlocks.
 - Count retained work across all connector backends and include bridge deadline failures. Avoid repeated UTF-8 sizing and front-buffer copies during multiline capture.
