@@ -43,6 +43,10 @@ The adapter contracts rotate more than 128 targets and the file-transport fixtur
 - A Windows CI run on an intermediate dependency merge failed to find one discovery target and passed on rerun. The log did not establish the cause. An independent local test reproduced a missing original target during a 45 ms registration gap. The bounded registration read now tolerates temporary absence and a partial write without replaying the command.
 - On the pending changes atop `b7be203`, the path test returned success for a missing selected executable when another instance was online. A simulated Xshell selection exception could also leave the original name bound. Both failures were reproduced before fixing scoped startup and invalidating unverified bindings. Both regression checks now pass.
 
+## Additional Windows runner regression
+
+The first PR run failed the shortcut count on Windows. All other CI jobs passed. A local reproduction with a directory containing CJK and a supplementary character produced the same zero links. Assigning the shortcut target through the legacy Windows Script Host property threw an argument error. The Unicode Shell Link API now saves and reads back the path and checks for unexpected arguments before publishing. The fixture verifies all five target paths and a second installation without new links. It passed locally with the debug binary. A separate read-only process-level check identified an elevated terminal where the normal launcher could not verify a path. It reported manual loading and made no attempt to access terminal input.
+
 ## Scope still requiring a native environment
 
 Xshell 8.0.0.26 discovery and identification of the script menu in its executable resources were checked on Windows. Xshell's live picker, script execution inside Xshell, and real Xshell SSH sessions remain unverified. The macOS desktop, Linux desktop and interactive client approval prompts were not exercised in this run. For native validation use the [desktop cases](../desktop-test-cases.md) on authorized idle fixtures. See the [installation guide](../installation.en.md) for manual menu paths, checks and upgrade boundaries.

@@ -8,7 +8,7 @@ const { assert, command, hash, readJSON, writeJSON } = require("./node_harness")
 async function run(binary) {
   const win = process.platform === "win32";
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-idempotent-"));
-  const app = path.join(root, "安装 & upgrade");
+  const app = path.join(root, "安装 & upgrade 🧪");
   const codex = path.join(root, "editor");
   const shortcuts = path.join(root, "private-menu");
   const env = {
@@ -87,9 +87,14 @@ async function run(binary) {
       assert.equal(hash(b),hash(path.join(alternate.SECURECRT_MCP_XSHELL_SCRIPTS,path.basename(b))));
       const links = fs.readdirSync(shortcuts).filter(n => n.endsWith(".lnk"));
       assert.equal(links.length,5,repaired.stderr);
+      for(const name of links) {
+        const raw=fs.readFileSync(path.join(shortcuts,name));
+        assert(raw.includes(Buffer.from(path.basename(app),"utf16le")),"lost Unicode in the launcher path");
+      }
       const before=links.map(f=>hash(path.join(shortcuts,f)));
       const again=await launch(["install"],alternate);
       assert.equal(again.code,0,again.stderr);
+      assert(again.stdout.includes("shortcuts=ready"),again.stderr);
       assert.deepEqual(links.map(f=>hash(path.join(shortcuts,f))),before,"duplicate menu links");
       assert.deepEqual(files.map(hash), initial.map(v=>v[0]));
       for(const backend of ["securecrt","xshell"]) {

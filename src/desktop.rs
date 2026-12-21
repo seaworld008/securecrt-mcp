@@ -293,7 +293,11 @@ pub async fn status(summary: bool) -> Result<()> {
             if pid > 0 && online.iter().any(|v| v["pid"] == pid) {
                 continue;
             }
-            let label = if pid == 0 {
+            let label = if app["source"] == "elevated_process" {
+                format!(
+                    "PID {pid}  管理员窗口，确认空闲后手动运行上方脚本 / elevated, load the verified entry manually when idle"
+                )
+            } else if pid == 0 {
                 "检测到 / found".to_string()
             } else {
                 format!("PID {pid}  未确认桥接 / unconfirmed")
@@ -374,6 +378,9 @@ fn choose<'a>(
     for (i, app) in choices.iter().enumerate() {
         let running = running_for(hosts, app.pid);
         let status = match running.as_slice() {
+            [] if app.source == "elevated_process" => {
+                "管理员窗口，需手动加载 / elevated, manual only"
+            }
             [] if app.path.as_os_str().is_empty() => "unverified",
             [] if existing => "not loaded",
             [] => "new window",
@@ -471,8 +478,8 @@ pub async fn install() -> Result<()> {
     .await
     {
         Ok(out) => println!("{}", String::from_utf8_lossy(&out)),
-        Err(_) => eprintln!(
-            "Start Menu unavailable. Use the start-*.cmd launchers in the application directory."
+        Err(error) => eprintln!(
+            "Start Menu unavailable ({error:#}). Use the start-*.cmd launchers in the application directory."
         ),
     }
     Ok(())
@@ -524,6 +531,21 @@ pub async fn start(mut args: Start) -> Result<()> {
     }
     let (path, hash) = verify_entry(backend)?;
     let apps = discover(backend, args.executable.as_deref()).await?;
+    if args.fresh_profile.is_none() {
+        for app in &apps {
+            if app.source == "elevated_process"
+                && (args.pid.is_empty() || args.pid.contains(&app.pid))
+                && running_for(&current, app.pid).is_empty()
+            {
+                eprintln!(
+                    "{} PID {} 管理员窗口。核对空闲和脚本状态后，在终端内手动运行 / Elevated terminal. Check idle and script status before using Run Script: {}",
+                    backend,
+                    app.pid,
+                    crate::native_choice_text(&path.to_string_lossy())
+                );
+            }
+        }
+    }
     let selected = choose(&args, &apps, &current)?;
     let mut outcomes = Vec::new();
     let mut started = false;
@@ -665,6 +687,16 @@ mod selection_tests {
         assert!(choose(&args, &[unknown], &[]).is_err());
         assert_eq!(choose(&args, &[app(0)], &[]).unwrap()[0].pid, 0);
         assert!(choose(&args, &[app(0), app(25)], &[]).is_err());
+    }
+
+    #[test]
+    fn an_unverified_window_cannot_become_an_automatic_cold_launch() {
+        let args = options();
+        let mut elevated = app(70);
+        elevated.source = "elevated_process".into();
+        elevated.path.clear();
+        elevated.trusted = false;
+        assert!(choose(&args, &[app(0), elevated], &[]).is_err());
     }
 
     #[test]

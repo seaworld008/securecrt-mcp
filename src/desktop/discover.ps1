@@ -3,6 +3,37 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $results = New-Object 'System.Collections.Generic.List[object]'
 $seen = @{}
+# A normal desktop cannot automate an elevated terminal. Diagnose it with
+# query-only access. Never use this hint as an executable or input target.
+function Test-ElevatedTerminal([int]$processId) {
+    try {
+        if (-not ('McpProcessLevel' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class McpProcessLevel {
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr proc,uint access,out IntPtr token);
+    [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token,int kind,out uint value,int size,out int count);
+    public static bool IsElevated(int pid){
+        var proc=OpenProcess(0x1000,false,pid);
+        if(proc==IntPtr.Zero)return false;
+        try {
+            IntPtr token;
+            if(!OpenProcessToken(proc,8,out token))return false;
+            try {
+                uint level;int n;
+                return GetTokenInformation(token,20,out level,4,out n) && n==4 && level!=0;
+            }finally{CloseHandle(token);}
+        }finally{CloseHandle(proc);}
+    }
+}
+'@
+        }
+        return (![McpProcessLevel]::IsElevated($PID) -and [McpProcessLevel]::IsElevated($processId))
+    } catch {return $false}
+}
 function Add-Terminal([string]$backend,[string]$file,[string]$source,[int]$processId=0) {
     if (!$file) { return }
     try {
@@ -46,7 +77,8 @@ foreach ($backend in @('securecrt','xshell')) {
         if ($proc.SessionId -ne $session) {continue}
         if ($proc.Path) { Add-Terminal $backend $proc.Path 'running' $proc.Id }
         if (!$proc.Path -or !$seen.ContainsKey("$($proc.Id)|" + $proc.Path)) {
-            $results.Add([ordered]@{backend=$backend;path='';source='unverified_process';pid=$proc.Id;version='';trusted=$false})
+            $kind=if (Test-ElevatedTerminal $proc.Id) {'elevated_process'} else {'unverified_process'}
+            $results.Add([ordered]@{backend=$backend;path='';source=$kind;pid=$proc.Id;version='';trusted=$false})
         }
     }
     if ($explicitPath) { continue }

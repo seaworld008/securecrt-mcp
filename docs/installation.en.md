@@ -101,6 +101,8 @@ For Codex, double-click `install-and-start-securecrt.cmd` or `install-and-start-
 | Partially active selection | Reuse matching instances and start only selected missing hosts. Older, unresponsive or duplicate generations require inspection. |
 | Login, MFA, security prompt, unknown dialog or different privileges | No blind keys or automatic confirmation. Resolve the local step, check status, then consider the native menu. |
 
+For an elevated terminal, check the process, existing script and idle state first. If no bridge is active, use the application's own Run Script menu with the verified entry shown by terminal status. The launcher queries process privilege without requesting elevation or opening a replacement window. Start Menu links use Unicode paths and are checked after writing. If local policy blocks shortcuts, use the launchers in the installation directory.
+
 `terminal-status.cmd` displays applications, the installed version and individual runtime status. The CLI supports the following workflows. Replace sample PIDs with specifically authorized idle processes. Use `--all` only for a fully authorized set of running processes of that backend in the current Windows session.
 
 ```powershell
