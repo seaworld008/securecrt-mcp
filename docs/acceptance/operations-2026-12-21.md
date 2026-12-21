@@ -2,7 +2,7 @@
 
 [操作手册](../operations.md) · [English guide](../operations.en.md) · [复测方法](../testing.md) · [脱敏数据](operations-2026-12-21.json) · [升级要点](../releases/0.7.0.md)
 
-**范围**。2026-12-21 UTC。本机从 [v0.6.0 源码](https://github.com/seaworld008/securecrt-mcp/commit/934a1d55745e7c672f0ef0b6a122c060d92c9cfe) 建立基线，同机以 `cargo build --locked --release` 编译基线和含未提交修改的 0.7.0。桥接协议均为 2。以下 Windows 指标来自本机构建，公开 ZIP 由发布流程独立编译。报告中的 `light1` 是 0.7.0 候选，`rc` 和 `pilot` 表示开发过程的中间构建。每个文件都按实际摘要区分。历史验收与旧发布资产未改写。
+**范围**。2026-12-21 UTC。本机从 [v0.6.0 源码](https://github.com/seaworld008/securecrt-mcp/commit/934a1d55745e7c672f0ef0b6a122c060d92c9cfe) 建立基线，同机以 `cargo build --locked --release` 编译基线和含未提交修改的 0.7.0。桥接协议均为 2。以下 Windows 指标来自本机构建，公开 ZIP 由发布流程独立编译。报告中的 `light1` 是 0.7.0 候选，`rc` 和 `pilot` 表示开发过程的中间构建。每个文件都按实际摘要区分。本机源码后续纳入 [实现提交](https://github.com/seaworld008/securecrt-mcp/commit/bfe461f9e57a49270bb39dbe5053ff2dce4dc2fa)。历史验收与旧发布资产未改写。
 
 | 条件 | 证据 |
 | --- | --- |
@@ -75,27 +75,54 @@
 
 快速 TCP 核心私有内存由 3.67 MiB 增至 8.27 MiB，末次保留 3,000 个防重操作与 32 个命令输出。四宿主候选的两个客户端各保留 1,251 个操作和 64 个输出。共享目录采样时临时文件峰值为 2，末次归零，请求和响应队列在各次采样均为零。各组内存、线程、句柄、文件、CPU、分位数及峰值见汇总数据。
 
+**相同负载的串并行对照**。另取 50 轮，保留四个 WSH 宿主和两个客户端，只改变独立调用能否重叠。两组各 914 次调用、200 次模拟命令、2 次独立核验。串行耗时 78.273 秒，并行耗时 28.786 秒。串行的发现 P95 为 170.337 毫秒，执行 P95 为 358.277 / 336.078 毫秒。并行的发现 P95 为 309.522 毫秒，执行 P95 为 502.504 / 474.471 毫秒。并发缩短总耗时，单项延迟仍受文件争用影响。附加对照单独计数。
+
+**Linux 隔离复测**。WSL 使用本机 Linux 文件系统。TCP 两标签 13,503 次调用耗时 3.330 秒，执行 P95 为 1.104 毫秒。两个 Engine、四个文件替身、每秒登记的 11,258 次调用耗时 11.118 秒，复用 P95 为 6.573 / 6.089 毫秒，执行 P95 为 15.610 / 16.047 毫秒。Windows 四组与 Linux 两组合计 72,044 次计数调用、16,000 次模拟命令，误投、重复和意外失败均为 0。未计入单独的串并行、阶段计时与连续测试。Linux 文件替身不代表 Linux 桌面支持。
+
 **租期**。605.038 秒的实际计时测试复用编译后的服务和 JScript 替身。32 秒时屏幕令牌与一次性核验均已过期，心跳未延长二者。63 秒时超出专用配置的 60 秒留存，重查显示过期且没有重发。124 秒时未绑定目标失效。605 秒时未续期的附件已过期，另一附件经 12 次心跳仍可用。全程仅一次模拟命令与一次模拟身份探测。
 
 ## 连续运行
 
 测试环境发生重置，12 份较早的报告中断，保留原始快照。最长一份来自 v0.6.0 源码基线，最后有效时间 18,039.308 秒（约 5 小时），含 6,162 次请求、242 次发送、30 次只读中断与恢复。该轮没有完整退出证据。其余各组单独列入 `interrupted`，均不计作完成。未进行连续 24 小时验收，未相加并发时长。24 至 72 小时的独立复测命令见[测试方法](../testing.md)。
 
-另起四组 5,400 秒的连续运行，分别覆盖基线 TCP、候选 TCP、文件 IPC 与真实 SecureCRT 专用窗口。中途采样单独保留，待正常退出后核对全部计数与资源趋势。
+中断后新建独立测试目录和进程，从零计时。四组均各自运行满 5,400 秒并正常结束。TCP 仅丢弃只读枚举回复，文件 IPC 每十轮让一个实例心跳过期，恢复后核对原附件。真实窗口在每次固定发送前重新核对本机对端及空闲帧。测试方法和复测上限见[控制器说明](../testing.md)。
+
+| 独立运行 | 实测秒数 | 样本数 | 计数调用 | 发送 | 缺口 / 恢复 | 误投 / 重复 / 失败 | 最大采样间隔（秒） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 基线 TCP | 5,400.263 | 20 | 1844 | 72 | 8 / 8 | 0 / 0 / 0 | 300.68 |
+| 候选 SecureCRT 窗口 | 5,400.390 | 20 | 按原生发送计 | 36 | 0 / 0 | 0 / 0 / 0 | 301.765 |
+| 候选四实例文件 IPC | 5,400.328 | 17 | 1100 | 240 | 6 / 6 | 0 / 0 / 0 | 360.857 |
+| 候选 TCP | 5,400.261 | 20 | 1844 | 72 | 8 / 8 | 0 / 0 / 0 | 300.679 |
+
+每个资源格为首值 / 采样峰值 / 末值。内存为 MiB，CPU 为首末采样间相对单逻辑核的平均占用百分比。两个进程看到的共享目录计数不能相加。
+
+| 进程 | 私有内存 | RSS | 线程 | 句柄 | CPU % | 临时文件 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 基线 TCP | 2.87 / 6.80 / 6.23 | 9.84 / 18.96 / 18.77 | 23 / 23 / 20 | 112 / 124 / 123 | 0.029 | 0 / 0 / 0 |
+| 候选 SecureCRT 窗口 · 核心 | 3.54 / 4.04 / 4.04 | 11.09 / 17.44 / 17.44 | 25 / 25 / 21 | 106 / 107 / 107 | 0.053 | 0 / 0 / 0 |
+| 候选 SecureCRT 窗口 · 宿主 | 81.54 / 81.54 / 79.00 | 136.73 / 136.73 / 132.87 | 37 / 37 / 26 | 959 / 959 / 833 | 18.34 | 0 / 0 / 0 |
+| 候选四实例文件 IPC · 客户端 1 | 3.18 / 6.07 / 5.88 | 10.86 / 19.13 / 19.05 | 22 / 28 / 19 | 96 / 105 / 98 | 0.044 | 0 / 0 / 0 |
+| 候选四实例文件 IPC · 客户端 2 | 3.26 / 6.05 / 5.86 | 10.91 / 19.15 / 19.07 | 23 / 27 / 19 | 97 / 104 / 98 | 0.052 | 0 / 0 / 0 |
+| 候选 TCP | 3.67 / 6.80 / 6.71 | 11.81 / 20.23 / 20.19 | 23 / 24 / 20 | 112 / 125 / 123 | 0.023 | 0 / 0 / 0 |
+
+候选真实窗口的发现、心跳复用与短命令 P95 分别为 55.98、36.24、93.41 毫秒。采样时未决和活动队列均为空。各次采样未见临时文件。操作台账随不同操作 ID 增长。有限时长和采样点不能证明长期无泄漏。
 
 ## 交付和检查
 
-同一个 0.7.0 Windows EXE 用前后两份清单打包。原清单含 173 个文件、根目录 29 个文件、压缩后 13.34 MB。新清单含 52 个文件、根目录 8 个文件、约 3.69 MB，压缩体积约下降 72%。这是本机清单对照，实际发布体积以随版资产为准。移除包内两份重复内嵌的 EXE，保留本机离线导出。Windows 实测双路并发导出、与旧生成器逐字节一致、重跑时间戳不变、用户编辑冲突拒绝。两种位数的 WSH 均完成嵌入解压和两次初始化。CMD 使用含中文、空格、括号、感叹号和 `&` 的隔离路径，验证取消、无输入、安装、单独初始化、重复安装、缺失程序和错误配置。
+同一个 0.7.0 Windows EXE 用前后两份清单打包。原清单含 173 个文件、根目录 29 个文件、压缩后 13.34 MB。新清单含 52 个文件、根目录 8 个文件、约 3.69 MB，压缩体积约下降 72%。这是本机清单对照，实际发布体积以随版资产为准。移除包内两份重复内嵌的 EXE，保留本机离线导出。Windows 实测双路并发导出、与旧生成器逐字节一致、重跑时间戳不变、用户编辑冲突拒绝。两种位数的 WSH 均完成嵌入解压和两次初始化。Linux 另实测解包后执行权限、两次安装的文件时间与内容、单独初始化和离线诊断。CMD 使用含中文、空格、括号、感叹号和 `&` 的隔离路径，验证取消、无输入、安装、单独初始化、重复安装、缺失程序和错误配置。
 
 - Windows 和 Linux 均运行 `cargo fmt --all -- --check`、`cargo check --locked --all-targets --all-features`、`cargo clippy --locked --all-targets --all-features -- -D warnings`、`cargo test --locked --all-targets --all-features`、`cargo build --locked` 和 `cargo build --locked --release`。Windows 默认 64 项通过、2 项跳过，加 `-- --include-ignored` 后共 66 项通过。Linux 78 项通过。
 - `node tests/run_node_tests.js <binary>` 完整运行。Windows 29 组、Linux 30 组入口，Windows 适配器 71 组合约。平台专属跳过项在对应系统另测。Windows 单独用 WSL 跑 `node tests/inline_script_contract.js <binary>`。`node tests/mac_adapter_contract.js <binary>` 的 97 项 Python 合约与编译后 TCP、重绘、核验和捕获检查通过。接口手册中的 11 组双语示例与编译后的工具定义一致。
 - `node tests/package_smoke.js <binary> <target>` 检查清单、逐文件内容、CRC、SHA-256、安装入口、权限及归档链接。`node scripts/validate_repository.js` 检查中英文入口、协议、示例和导航。`git diff --check` 检查空白错误。
-- 浏览器使用独立 Chromium 159 渲染中英文页面。320 至 1440 像素、无 JavaScript 和 200% 文字放大共 16 组。首次发现英文导航溢出，调整布局后复测通过。检查键盘切换、复制成功与拒绝回退、FAQ 和减少动态效果。剪贴板是隔离替身。
+- 另用发布流程的 `--target` 参数在本机重跑。Rust 主机与目标一致，执行完整 Node 回归后重新计算同一程序的 SHA-256，并核对归档成员。Windows x64 为 `b452c5be28ecc20e5f259913346e1a52ec6ba5ccd0a9e70425d3d4914e29f4a0`，Linux x64 为 `adc6f81c8b3dd1318c48ad24f11ac9321bc4364bb26ec4a819bdc8265c290c2d`。只比较同一次构建的程序与归档。
+- 浏览器使用独立 Chromium 159 渲染中英文页面。320 至 1440 像素、无 JavaScript 和 200% 文字放大共 16 组。首次发现英文导航溢出，调整布局后复测通过。检查键盘切换、复制成功与拒绝回退、FAQ 和减少动态效果。剪贴板是隔离替身。另用 axe-core 4.14.1 扫描两种语言、两种宽度和三组切换状态，共 12 组。未发现自动判定的违规项。独立检查发现平台分隔符对比度为 4.324，调整后实测 25 种文字与背景组合的最低值为 5.593。自动检查不能替代辅助技术的真机测试。
 
-**未测边界**。Xshell 与 macOS 真机界面、Intel Mac 原生运行、业务 SSH、真正的跳板账号切换、VPN 物理中断、整机休眠与改时钟、断电、真实客户端审批拒绝均不在本轮实测范围。模拟断连、时钟跳跃、屏幕变化、策略拒绝和存储故障是各自独立的合约检查。没有通过更换会话、放宽期限或重试未知操作消除失败。
+**未测边界**。Xshell 与 macOS（含 Intel）的真实终端界面、业务 SSH、真正的跳板账号切换、VPN 物理中断、整机休眠与改时钟、断电、真实客户端审批拒绝均不在本轮实测范围。模拟断连、时钟跳跃、屏幕变化、策略拒绝和存储故障是各自独立的合约检查。没有通过更换会话、放宽期限或重试未知操作消除失败。
+
+GitHub 的 [首次 ARM64 适配器任务](https://github.com/seaworld008/securecrt-mcp/actions/runs/50827003021) 因执行机容量不足未启动，重跑通过。后续 [Intel 任务](https://github.com/seaworld008/securecrt-mcp/actions/runs/50832676999/job/156883721490) 已执行同一套适配器契约，该次 ARM64 任务也遇到过排队取消。执行机未分配的任务不计通过，合并和发布仍须核对最终提交。
 
 ## English summary
 
 Two independent, isolated SecureCRT 9.6.0 runs measured short-command P95 of 77.93 and 76.68 ms, down from 219.89 and 229.46 ms on the same-machine source baseline. Both capture paths returned all 2,500 lines within the original ten seconds. The responder used local RAW sockets. Remote SSH latency was unmeasured.
 
-The four candidate load runs recorded 47,283 calls, 10,500 synthetic executions and two separate synthetic identity probes. No misroutes, duplicates or unexpected failures were observed. Saturated WSH and rapid file publication still exceeded some healthy-session targets. The WSH comparison uses a prior development build. Native Xshell and macOS UI and live AI client approvals remain untested. A reset interrupted twelve earlier runs, including a baseline with about five hours of observation. No 24-hour pass is claimed. See the [numeric report](operations-2026-12-21.json) and [manual](../operations.en.md).
+The four Windows candidate load runs recorded 47,283 calls, 10,500 synthetic executions and two separate synthetic identity probes. Two additional Linux runs brought the total to 72,044 calls and 16,000 synthetic executions. No misroutes, duplicates or unexpected failures were observed. Saturated WSH and rapid file publication still exceeded some healthy-session targets. The WSH comparison uses a prior development build. Native Xshell and macOS UI and live AI client approvals remain untested. A reset interrupted twelve earlier runs, including a baseline with about five hours of observation. Four fresh 90-minute runs then completed with clean exits. The new TCP and file fixtures recovered all 14 injected interruptions. The real isolated SecureCRT window completed 36 fixed operations with P95 of 93.41 ms. No 24-hour pass is claimed. See the [numeric report](operations-2026-12-21.json) and [manual](../operations.en.md).
