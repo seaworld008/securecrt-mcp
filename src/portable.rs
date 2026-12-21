@@ -11,13 +11,127 @@ use std::process::Command;
 use std::{fs, path::Path};
 
 #[cfg(windows)]
+fn payload(binary: &[u8], hash: &str, managed: Option<&Path>) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::fmt::Write;
+    let mut common = format!(
+        "var MCP_BINARY_SHA256 = \"{hash}\";\nvar MCP_BINARY_SIZE = {};\nvar MCP_NATIVE_SOURCE = {};\n",
+        binary.len(),
+        serde_json::to_string(WINDOWS_BRIDGE_SCRIPT)?
+    );
+    if let Some(relative) = managed {
+        writeln!(
+            common,
+            "var MCP_PROGRAM = {};",
+            serde_json::to_string(relative)?
+        )?;
+    } else {
+        // Init-only installations and on-demand exports remain self-contained.
+        common.push_str("var MCP_BINARY_BASE64 = [\n");
+        let encoded = STANDARD.encode(binary);
+        for (index, chunk) in encoded.as_bytes().chunks(8192).enumerate() {
+            if index > 0 {
+                common.push_str(",\n")
+            }
+            common.push('"');
+            common.push_str(std::str::from_utf8(chunk)?);
+            common.push('"');
+        }
+        common.push_str("\n];\n");
+    }
+    common.push_str(include_str!("../bridge/portable_launcher.js"));
+    ensure!(
+        common.is_ascii(),
+        "Windows JScript requires ASCII-safe source"
+    );
+    Ok(common)
+}
+
+#[cfg(windows)]
+fn entry(backend: &str, preamble: &str, common: &str) -> String {
+    let header = if backend == "securecrt" {
+        "# $language = \"JScript\"\n# $interface = \"1.0\"\n"
+    } else {
+        ""
+    };
+    format!("{header}var MCP_BACKEND = \"{backend}\";\n{preamble}{common}")
+}
+
+/// Only the explicitly requested portable pair embeds two copies of the EXE.
+/// Publish a complete new directory. An existing pair is reusable only when
+/// both files match. Never edit a user-owned script or touch the app home.
+#[cfg(windows)]
+pub fn export(root: &Path) -> Result<()> {
+    use std::{io::Write, path::Component};
+    ensure!(
+        root.is_absolute()
+            && root.to_string_lossy().as_bytes().get(1) == Some(&b':')
+            && root
+                .components()
+                .all(|c| !matches!(c, Component::ParentDir)),
+        "choose an absolute local directory without parent references"
+    );
+    for part in root.ancestors() {
+        reject_symlink(part)?;
+    }
+    ensure!(
+        root.is_dir(),
+        "portable export requires an existing parent directory"
+    );
+    let exe = fs::read(std::env::current_exe()?)?;
+    let common = payload(&exe, &digest::sha256_hex(&exe), None)?;
+    let dir = root.join("portable");
+    let preamble = "// Self-contained Windows package; select this file inside the terminal.\n";
+    let targets = ["securecrt", "xshell"];
+    let matches = || -> Result<()> {
+        reject_symlink(&dir)?;
+        for name in targets {
+            let path = dir.join(format!("mcp-{name}.js"));
+            ensure!(
+                digest::file_sha256(&path)? == digest::sha256_hex(entry(name, preamble, &common)),
+                "existing portable scripts differ. Choose a new directory"
+            );
+        }
+        Ok(())
+    };
+    if dir.try_exists()? {
+        matches()?;
+    } else {
+        let stage = root.join(format!(".portable-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&stage)?;
+        let result = (|| -> Result<()> {
+            for name in targets {
+                let mut file = fs::File::create_new(stage.join(format!("mcp-{name}.js")))?;
+                file.write_all(entry(name, preamble, &common).as_bytes())?;
+                file.sync_all()?;
+            }
+            // On Windows renaming a directory over another directory fails.
+            // A concurrent export might have completed first.
+            fs::rename(&stage, &dir)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for name in targets {
+                let _ = fs::remove_file(stage.join(format!("mcp-{name}.js")));
+            }
+            let _ = fs::remove_dir(&stage);
+            if !dir.try_exists()? {
+                return Err(error);
+            }
+            matches()?;
+        }
+    }
+    println!("portable={}", dir.display());
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn install_scripts(
     tx: &mut Transaction,
     binary: &[u8],
     hash: &str,
     managed: Option<&Path>,
 ) -> Result<()> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use std::fmt::Write;
     let root = config::app_dir()?;
     ensure!(
@@ -38,44 +152,18 @@ pub fn install_scripts(
     for u in root.to_string_lossy().encode_utf16() {
         write!(home, "\\u{u:04x}")?
     }
-    let mut common = format!(
-        "var MCP_INSTALLED_HOME = \"{home}\";\nvar MCP_BINARY_SHA256 = \"{hash}\";\nvar MCP_BINARY_SIZE = {};\nvar MCP_NATIVE_SOURCE = {};\n",
-        binary.len(),
-        serde_json::to_string(WINDOWS_BRIDGE_SCRIPT)?
-    );
-    if let Some(executable) = managed {
-        let relative = executable.strip_prefix(&root)?;
-        writeln!(
-            common,
-            "var MCP_PROGRAM = {};",
-            serde_json::to_string(relative)?
-        )?;
-    } else {
-        // Init-only installs and ZIP entries remain self-contained.
-        common.push_str("var MCP_BINARY_BASE64 = [\n");
-        let encoded = STANDARD.encode(binary);
-        for (index, chunk) in encoded.as_bytes().chunks(8192).enumerate() {
-            if index > 0 {
-                common.push_str(",\n")
-            }
-            common.push('"');
-            common.push_str(std::str::from_utf8(chunk)?);
-            common.push('"');
-        }
-        common.push_str("\n];\n");
-    }
-    common.push_str(include_str!("../bridge/portable_launcher.js"));
+    let preamble = format!("var MCP_INSTALLED_HOME = \"{home}\";\n");
+    let common = payload(
+        binary,
+        hash,
+        managed.map(|exe| exe.strip_prefix(&root)).transpose()?,
+    )?;
     let mut manifest = json!({"version":env!("CARGO_PKG_VERSION"),"binary_sha256":hash});
     for (backend, dirs) in [
         ("securecrt", secure_dirs),
         ("xshell", config::xshell_script_dirs()?),
     ] {
-        let header = if backend == "securecrt" {
-            "# $language = \"JScript\"\n# $interface = \"1.0\"\n"
-        } else {
-            ""
-        };
-        let script = format!("{header}var MCP_BACKEND = \"{backend}\";\n{common}");
+        let script = entry(backend, &preamble, &common);
         manifest[backend] = json!(digest::sha256_hex(script.as_bytes()));
         for folder in dirs {
             transaction::ensure_directory(&folder)?;
@@ -118,7 +206,7 @@ fn host_runtime() -> Value {
         use std::os::windows::process::CommandExt;
         // Read the exact parent terminal process, rather than guessing from PATH.
         let script = format!(
-            "$p=Get-CimInstance Win32_Process -Filter 'ProcessId={}'; $h=Get-CimInstance Win32_Process -Filter ('ProcessId='+$p.ParentProcessId); $v=(Get-Item -LiteralPath $h.ExecutablePath).VersionInfo; $f=[IO.File]::OpenRead($h.ExecutablePath); try {{ $b=New-Object IO.BinaryReader($f); $f.Position=60; $pe=$b.ReadInt32(); $f.Position=$pe+4; $machine=$b.ReadUInt16() }} finally {{ $f.Dispose() }}; @{{terminal_version=($v.ProductVersion -replace ',\\s*','.');host_pid=$h.ProcessId;os_version=[Environment]::OSVersion.Version.ToString();architecture=switch($machine){{34404{{'x64'}} 332{{'x86'}} 43620{{'arm64'}} default{{'unknown'}}}}}} | ConvertTo-Json -Compress",
+            "$p=Get-CimInstance Win32_Process -Filter 'ProcessId={}'; $h=Get-CimInstance Win32_Process -Filter ('ProcessId='+$p.ParentProcessId); $v=(Get-Item -LiteralPath $h.ExecutablePath).VersionInfo; $f=[IO.File]::OpenRead($h.ExecutablePath); try {{ $b=New-Object IO.BinaryReader($f); $f.Position=60; $pe=$b.ReadInt32(); $f.Position=$pe+4; $machine=$b.ReadUInt16() }} finally {{ $f.Dispose() }}; @{{terminal_version=($v.ProductVersion -replace ',\\s*','.');host_pid=$h.ProcessId;host_birth=$h.CreationDate.ToUniversalTime().Ticks.ToString();os_version=[Environment]::OSVersion.Version.ToString();architecture=switch($machine){{34404{{'x64'}} 332{{'x86'}} 43620{{'arm64'}} default{{'unknown'}}}}}} | ConvertTo-Json -Compress",
             std::process::id()
         );
         let program = std::env::var_os("WINDIR")

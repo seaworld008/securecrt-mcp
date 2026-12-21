@@ -1,6 +1,6 @@
 # securecrt-mcp
 
-[简体中文](README.md) · [English](README.en.md) · [文档地图](docs/README.md)
+[简体中文](README.md) · [English](README.en.md) · [文档地图](docs/README.md) · [项目主页](https://seaworld008.github.io/securecrt-mcp/)
 
 让 AI 助手通过你已经登录的 SSH Tab 工作。**securecrt-mcp** 是本机 Rust MCP Server，面向通过 **SecureCRT 或 Xshell** 管理远端系统的用户，可接入 Codex、Claude 等 MCP 客户端。
 
@@ -49,9 +49,9 @@ MCP 客户端通过一个长生命周期 Rust Engine 复用已认证的桌面终
 
 ### 1. 下载并安装
 
-从 [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest) 下载对应系统与架构的包，核对随附 `SHA256SUMS`，完整解压到稳定目录。当前版本为 **0.6.0**；二进制、桥接和文档应来自同一版本。
+从 [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest) 下载对应系统与架构的包，核对随附 `SHA256SUMS`，完整解压到稳定目录。本指南适用于 **0.7.0**。二进制、桥接和文档应来自同一版本。
 
-Windows 用户先看[从这里开始](START-HERE.md)。同一个安装入口支持初装、修复和重复运行。
+**Windows 双击 `Start.cmd`**。使用 Codex 时选 1（SecureCRT）或 2（Xshell），只安装选 3。Claude 等其他客户端选 4。选 7 查看本机状态。下表的直接启动器都在 `tools` 目录。需要单文件 JScript 时选 8，在本机离线导出到 `portable`。详见[从这里开始](START-HERE.md)。
 
 | 使用方式 | 安装入口 | 下一步 |
 | --- | --- | --- |
@@ -75,11 +75,11 @@ Windows 启动器按进程选择窗口。已有桥接可直接复用。新增 Ta
 | Windows / Xshell | Tools → Script → Run Script | `mcp-xshell.js` |
 | macOS / SecureCRT | Script → Run | `mcp-securecrt.py` |
 
-Windows 包内的 `show-paths.cmd` 可显示准确路径。脚本须在终端内部加载；不要在文件管理器中双击 `.js`。SecureCRT 每个进程加载一次；Xshell 以实际发现范围为准。保持终端和桥接运行，然后重载 AI 客户端的 MCP 连接。客户端负责启动 `serve`，通常无需另开服务窗口。OpenSSH 后端跳过这一步。
+Windows 包内 `tools` 中的 `show-paths.cmd` 可显示准确路径。脚本须在终端内部加载；不要在文件管理器中双击 `.js`。SecureCRT 每个进程加载一次；Xshell 以实际发现范围为准。保持终端和桥接运行，然后重载 AI 客户端的 MCP 连接。客户端负责启动 `serve`，通常无需另开服务窗口。OpenSSH 后端跳过这一步。
 
 ### 3. 检查并验证
 
-可使用包内 `check-securecrt.cmd`、`check-xshell.cmd`，或执行以下诊断命令。示例中的 `securecrt-mcp` 指所选二进制；Windows 使用 `securecrt-mcp.exe` 的实际路径。
+可使用 `tools` 下的 `check-securecrt.cmd`、`check-xshell.cmd`，或执行以下诊断命令。示例中的 `securecrt-mcp` 指所选二进制；Windows 使用 `securecrt-mcp.exe` 的实际路径。
 
 ```sh
 securecrt-mcp --version
@@ -108,6 +108,12 @@ securecrt-mcp doctor --backend openssh
 ```
 
 ## 日常使用
+
+**v0.7.0** 将工具从 v0.6.0 的 18 个增至 24 个，桥接协议保持为 2。先查看实际 `tools/list` 和客户端允许的工具范围。新工具见[跳板运维与回执恢复](docs/operations.md)。
+
+1. 用 `connector_doctor` 对照 MCP 进程、磁盘安装和每个窗口实际加载的脚本。一个实例失联时保留其他实例的诊断。
+2. 代理地址或标签标题无法证明当前 shell 身份。需要严格核验时，先按原附件读屏并确认空闲，经单独授权才使用 `connector_verify_target`。在同一附件上提交一次 `expected_target`。核验只支持配套的 SecureCRT 适配器。
+3. `connector_exec_multi` 只并行执行固定巡检。`connector_exec_script` 只接受受限语法。`connector_upload` 和 `connector_download` 仅使用明确选择的 OpenSSH `exec` 连接和私有目录。上传文件不会执行它。
 
 工具统一使用 `connector_*` 命名。先发现并绑定明确目标，后续调用复用返回的 `session_id`；Tab 名称或序号不能代替附件句柄。推荐保持一个 MCP 连接，以保留任务状态、输出分页和操作去重记录。
 
@@ -161,9 +167,9 @@ SecureCRT 默认 `ReadString` 路径在同一原生线程上混合长输出与�
 
 ## 停止、升级与排障
 
-Windows **0.6.0** 桥接支持正常停止。确认无运行中或结果未明的命令后，打开 `stop-securecrt.cmd` 或 `stop-xshell.cmd`，选择明确实例并确认；输入 `0` 可取消。桥接自然退出并保留 SSH 登录，可避免 SecureCRT 原生强制取消的 `Script Cancelled` 提示。命令行等价入口为 `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`；Xshell 使用 `--backend xshell`。
+Windows 桥接自 **0.6.0** 起支持正常停止。确认无运行中或结果未明的命令后，打开 `stop-securecrt.cmd` 或 `stop-xshell.cmd`，选择明确实例并确认；输入 `0` 可取消。桥接自然退出并保留 SSH 登录，可避免 SecureCRT 原生强制取消的 `Script Cancelled` 提示。命令行等价入口为 `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`；Xshell 使用 `--backend xshell`。
 
-Windows 托管安装可用 `check-update.cmd` 查询正式版，用 `update.cmd` 下载、核验并升级。也可以离线运行已校验新包中的 `install.cmd`。升级保留原有审批和令牌。磁盘更新不会中断旧进程。确认空闲后，分别正常停止旧桥接、加载新入口并重载客户端。详见[升级与恢复](docs/installation.md#upgrade)。
+Windows 托管安装可用 `check-update.cmd` 查询正式版，用 `update.cmd` 下载、核验并升级。也可以离线运行已校验新包中的 `tools/install.cmd`。升级保留原有审批和令牌。磁盘更新不会中断旧进程。确认空闲后，分别正常停止旧桥接、加载新入口并重载客户端。详见[升级与恢复](docs/installation.md#upgrade)。
 
 | 现象 | 下一步 |
 | --- | --- |

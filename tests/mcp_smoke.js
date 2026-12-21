@@ -49,6 +49,8 @@ async function run(binary) {
     ).stdout;
     assert(
       codex.includes('default_tools_approval_mode = "prompt"') &&
+        !codex.includes("[mcp_servers.securecrt.tools.") &&
+        !codex.includes('approval_mode = "approve"') &&
         codex.includes("connector_list") &&
         !codex.includes("securecrt_connector_list"),
     );
@@ -59,7 +61,11 @@ async function run(binary) {
     mcp = await new MCP(binary, env).start();
     const tools = (await mcp.request("tools/list")).result.tools,
       names = Object.fromEntries(tools.map((t) => [t.name, t]));
-    assert.equal(tools.length, 18);
+    assert.equal(tools.length, 24);
+    for (const name of ["connector_verify_target","connector_exec_multi","connector_exec_script","connector_upload","connector_download"]) {
+      assert(names[name].annotations.destructiveHint && !names[name].annotations.readOnlyHint, name);
+    }
+    assert(names.connector_doctor.annotations.readOnlyHint);
     const configuredTools=JSON.parse(codex.match(/^enabled_tools = (\[.*\])$/m)[1]);
     assert.deepEqual([...configuredTools].sort(),tools.map(t=>t.name).sort(),
       "generated terminal toolset must include every exposed connector tool");

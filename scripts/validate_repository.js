@@ -16,6 +16,7 @@ const bilingualGuides = [
   ["docs/README.md", "docs/README.en.md"],
   ["docs/installation.md", "docs/installation.en.md"],
   ["docs/agent-usage.md", "docs/agent-usage.en.md"],
+  ["docs/operations.md", "docs/operations.en.md"],
   ["docs/clients/codex.md", "docs/clients/codex.en.md"],
   ["docs/clients/claude.md", "docs/clients/claude.en.md"],
 ];
@@ -64,6 +65,12 @@ function run() {
   );
   assert.equal(source.match(/^PROTOCOL_VERSION\s*=\s*(\d+)/m)[1], "2");
   const windows = readFile(path.join(root, "bridge/windows_bridge.js"));
+  for (const entry of ["bridge/windows_bridge.js", "bridge/mcp-securecrt.py"]) {
+    assert(
+      !fs.readFileSync(path.join(root, entry), "utf8").includes("\r"),
+      entry + ": use LF so the embedded source digest is portable",
+    );
+  }
   assert.equal(
     windows.match(/^var MCP_WINDOWS_VERSION\s*=\s*["']([^"']+)["']/m)[1],
     version(),
@@ -89,7 +96,7 @@ function run() {
     const content = readFile(path.join(root, name));
     const english = name === "README.en.md";
     for (const entry of ["mcp-securecrt.js","mcp-xshell.js","mcp-securecrt.py",
-      "install-and-start-securecrt.cmd","install-and-start-xshell.cmd","terminal-status.cmd","update.cmd"]) {
+      "Start.cmd","install-and-start-securecrt.cmd","install-and-start-xshell.cmd","terminal-status.cmd","update.cmd"]) {
       assert(content.includes("`"+entry+"`"),name+" lacks current launcher "+entry);
     }
     assert(
@@ -104,6 +111,7 @@ function run() {
       english ? "docs/README.en.md" : "docs/README.md",
       english ? "docs/installation.en.md" : "docs/installation.md",
       english ? "docs/agent-usage.en.md" : "docs/agent-usage.md",
+      english ? "docs/operations.en.md" : "docs/operations.md",
       english ? "docs/clients/codex.en.md" : "docs/clients/codex.md",
       english ? "docs/clients/claude.en.md" : "docs/clients/claude.md",
       english ? "docs/agent-setup.md#english-prompt" : "docs/agent-setup.md",
@@ -117,6 +125,7 @@ function run() {
         "docs/README.md",
         "docs/installation.md",
         "docs/agent-usage.md",
+        "docs/operations.md",
         "docs/clients/codex.md",
         "docs/clients/claude.md",
       ]);
@@ -192,6 +201,7 @@ function run() {
       "installation.md",
       "agent-setup.md",
       "agent-usage.md",
+      "operations.md",
       "agent-maintenance.md",
       "clients/codex.en.md",
       "clients/codex.md",
@@ -209,6 +219,7 @@ function run() {
       "installation.en.md",
       "agent-setup.md#english-prompt",
       "agent-usage.en.md",
+      "operations.en.md",
       "agent-maintenance.md",
       "clients/codex.en.md",
       "clients/codex.md",
@@ -243,6 +254,7 @@ function run() {
     const prompt = suffix ? "#english-prompt" : "#中文提示词";
     navigation[`docs/installation${suffix}.md`] = [
       `README${suffix}.md`,
+      `operations${suffix}.md`,
       `agent-setup.md${prompt}`,
       `agent-usage${suffix}.md`,
       `clients/codex${suffix}.md`,
@@ -250,12 +262,22 @@ function run() {
     ];
     navigation[`docs/agent-usage${suffix}.md`] = [
       `README${suffix}.md`,
+      `operations${suffix}.md`,
       `installation${suffix}.md`,
       `agent-setup.md${prompt}`,
       `clients/codex${suffix}.md`,
       `clients/claude${suffix}.md`,
     ];
+    navigation[`docs/operations${suffix}.md`] = [
+      `agent-usage${suffix}.md`,
+      `installation${suffix}.md`,
+      "testing.md",
+    ];
+    for (const [language, body] of codeExamples(read(`docs/operations${suffix}.md`))) {
+      if (language === "json") JSON.parse(body);
+    }
     navigation[`docs/clients/codex${suffix}.md`] = [
+      `../operations${suffix}.md`,
       `../README${suffix}.md`,
       `../installation${suffix}.md`,
       `../agent-usage${suffix}.md`,

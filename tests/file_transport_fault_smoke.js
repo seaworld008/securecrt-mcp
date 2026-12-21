@@ -24,10 +24,16 @@ class FileAdapter {
     this.blockedUntil = 0;
     this.gapSeconds = 0;
     this.working = false;
+    this.registrationInterval = 0;
+    this.lastRegistration = 0;
     this.publish();
+    this.pollEvery(2);
+  }
+  pollEvery(ms) {
+    clearInterval(this.timer);
     this.timer = setInterval(
       () => this.tick().catch((e) => (this.error = e)),
-      2,
+      ms,
     );
   }
   publish() {
@@ -35,12 +41,14 @@ class FileAdapter {
       protocol_version: 2,
       bridge_instance: this.instance,
       last_poll_ms: Date.now(),
+      ...this.registration,
     });
     try {
       fs.renameSync(
         path.join(this.directory, "ready.tmp"),
         path.join(this.directory, "ready.json"),
       );
+      this.lastRegistration = Date.now();
     } catch (e) {
       if (e.code !== "EPERM" && e.code !== "EACCES") throw e;
     }
@@ -55,7 +63,8 @@ class FileAdapter {
     if (this.working) return;
     this.working = true;
     try {
-      if (Date.now() >= this.blockedUntil) this.publish();
+      if (Date.now() >= this.blockedUntil &&
+          Date.now() - this.lastRegistration >= this.registrationInterval) this.publish();
       for (const name of fs
         .readdirSync(this.directory)
         .filter((x) => x.endsWith(".request.json"))) {
@@ -74,6 +83,12 @@ class FileAdapter {
         };
         try {
           this.calls.push(q.method);
+          if(q.method==="list_sessions" && this.delayListOnce) {
+            const delay = this.delayListOnce;
+            this.delayListOnce=0;
+            this.observedListBudget=q.deadline_ms-Date.now();
+            await sleep(delay);
+          }
           let result =
             q.method === "list_sessions"
               ? {
@@ -82,8 +97,10 @@ class FileAdapter {
                   ],
                 }
               : await this.fake.method(q.method, q.params);
-          if (q.method === "attach")
-            result.attachment_id = this.instance + "/attachment/1";
+          if (q.method === "attach") {
+            assert(result.attachment_id.startsWith(this.instance + "/attachment/"));
+            assert.equal(this.fake.bindings.get(result.attachment_id), q.params.session);
+          }
           if (q.method === "prepare_and_begin" && this.gapSeconds)
             this.pause(this.gapKind, this.gapSeconds);
           response.result = result;

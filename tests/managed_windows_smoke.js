@@ -82,6 +82,16 @@ async function run(binary) {
     for(const backend of ["securecrt","xshell"]) {
       const group=hosts.filter(h=>h.backend===backend);
       await check(backend,group);
+      const simultaneous=await Promise.all(Array.from({length:4},(_,i)=>command(binary,
+        ["start","--backend",backend,"--pid",String(group[i%2].child.pid)],env)));
+      for(const [i,attempt] of simultaneous.entries()){
+        assert.equal(attempt.code,0,attempt.stderr);
+        const report=JSON.parse(attempt.stdout);
+        assert.equal(report.state,"already_running");
+        assert.equal(report.remote_input,false);
+        assert.deepEqual(report.hosts.map(h=>h.instance),[group[i%2].id]);
+      }
+      console.log("PASS: "+backend+" simultaneous start requests all reuse their selected WSH generation");
       const ambiguous=await command(binary,["stop-native-host","--backend",backend,"--confirmed-idle"],env);
       assert.notEqual(ambiguous.code,0,"must not guess which window to stop");
       await stop(group[0]);

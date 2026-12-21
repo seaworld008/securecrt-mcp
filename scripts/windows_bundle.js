@@ -2,15 +2,21 @@
 
 // Keep setup, explicitly requested launch and status distinct. The launcher
 // selects verified processes and never opens an SSH connection itself.
-function entry(commands, success, failure) {
+function entry(commands, success, failure, confirmStop = false) {
   return Buffer.from([
     "@echo off",
     "setlocal DisableDelayedExpansion",
-    'cd /d "%~dp0"',
+    'cd /d "%~dp0.." || exit /b 2',
     'chcp 65001 >nul',
-    'if not exist "%~dp0securecrt-mcp.exe" goto missing',
+    'if not exist ".\\securecrt-mcp.exe" goto missing',
+    ...(confirmStop ? [
+      'echo Confirm no command is running or unresolved before stopping the bridge.',
+      '"%SystemRoot%\\System32\\choice.exe" /C YN /N /M "Stop the idle bridge? [Y/N] "',
+      "if errorlevel 2 exit /b 0",
+      "if not errorlevel 1 exit /b 1",
+    ] : []),
     ...commands.flatMap((args) => [
-      '"%~dp0securecrt-mcp.exe" ' + args,
+      '".\\securecrt-mcp.exe" ' + args,
       'set "mcp_exit=%errorlevel%"',
       'if not "%mcp_exit%"=="0" goto failed',
     ]),
@@ -32,8 +38,62 @@ function entry(commands, success, failure) {
   ].join("\r\n"), "ascii");
 }
 
-function windowsUserFiles() {
+// Only fixed labels and fixed relative paths reach CMD. No user input is
+// expanded into shell source. The default and a closed input stream do nothing.
+const choices = [
+  ["install-and-start-securecrt", "Codex + SecureCRT    安装并启动 / Install and start"],
+  ["install-and-start-xshell",    "Codex + Xshell       安装并启动 / Install and start"],
+  ["install",                     "Codex                仅安装或修复 / Install or repair"],
+  ["initialize-only",             "Claude / Other MCP   仅初始化，不配置 Codex / Initialize only"],
+  ["start-securecrt",             "SecureCRT            启动或复用 / Start or reuse"],
+  ["start-xshell",                "Xshell               启动或复用 / Start or reuse"],
+  ["terminal-status",             "Status               查看本地版本与桥接 / Check versions"],
+  ["export-portable",             "Portable             离线导出独立脚本 / Export scripts"],
+];
+
+function menu(version) {
+  const keys = choices.map((_, i) => i + 1);
+  return Buffer.from([
+    "@echo off",
+    "setlocal EnableExtensions DisableDelayedExpansion",
+    'chcp 65001 >nul',
+    "echo.",
+    "echo   SecureCRT MCP   v" + version,
+    "echo   --------------------------------------------------------------",
+    "echo   初次使用 / Set up",
+    ...choices.flatMap(([, label], i) => [
+      ...(i === 4 ? ["echo.", "echo   日常使用 / Manage"] : []),
+      "echo     [" + keys[i] + "]  " + label,
+    ]),
+    "echo     [0]  退出 / Exit",
+    "echo.",
+    "echo   只选择已获准且空闲的窗口 / Select authorized idle windows only.",
+    "echo.",
+    '"%SystemRoot%\\System32\\choice.exe" /C 0' + keys.join("") + ' /N /M "  请选择 / Choose [0-8]  "',
+    "if errorlevel " + (keys.length + 2) + " exit /b 2",
+    ...keys.slice().reverse().map(k => "if errorlevel " + (k+1) + " goto action" + k),
+    "exit /b 0",
+    ...choices.flatMap(([name], i) => [
+      ":action" + keys[i],
+      'if not exist "%~dp0tools\\' + name + '.cmd" goto missing',
+      '"%~dp0tools\\' + name + '.cmd"',
+      "exit /b 2",
+    ]),
+    ":missing",
+    "echo   缺少文件，请完整解压 / Extract the complete ZIP first.",
+    "pause",
+    "exit /b 2",
+    "",
+  ].join("\r\n"), "utf8");
+}
+
+function windowsUserFiles(version) {
   const files = Object.entries({
+    "export-portable.cmd": entry(
+      ["export-portable"],
+      "Portable scripts verified. Select the matching JS file from inside your terminal.",
+      "Cannot export scripts. Preserve existing files and use a new local folder.",
+    ),
     "install.cmd": entry(
       ["install", "doctor --offline", "doctor --backend xshell --offline", "paths"],
       "Local installation checked. Use start-securecrt.cmd or start-xshell.cmd and reload Codex.",
@@ -87,14 +147,12 @@ function windowsUserFiles() {
     files.push({name: "stop-" + backend + ".cmd", data: entry([
       'stop-native-host --backend ' + backend + ' --choose --confirmed-idle',
     ], "Stop request finished. Review the result above; SSH connections remain open.",
-    "Bridge was not confirmed stopped. Inspect its state; do not retry an unknown result.")});
-    const file = files[files.length - 1];
-    file.data = Buffer.from(file.data.toString("ascii").replace(
-      '"%~dp0securecrt-mcp.exe" stop-native-host',
-      'echo Confirm no command is running or unresolved before stopping the bridge.\r\nchoice /c YN /n /m "Stop the idle bridge? [Y/N] "\r\nif errorlevel 2 exit /b 0\r\nif errorlevel 1 goto confirmed\r\nexit /b 1\r\n:confirmed\r\n"%~dp0securecrt-mcp.exe" stop-native-host',
-    ), "ascii");
+    "Bridge was not confirmed stopped. Inspect its state; do not retry an unknown result.", true)});
   }
-  return files;
+  return [
+    { name: "Start.cmd", data: menu(version) },
+    ...files.map(({name, data}) => ({name: "tools/" + name, data})),
+  ];
 }
 
 module.exports = { windowsUserFiles };

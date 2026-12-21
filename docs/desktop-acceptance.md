@@ -1,5 +1,6 @@
 > 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `mcp-securecrt.py` 原生层，工具均为 JS/Rust。
 
+0.7.0 的 [Windows 实测和限制](acceptance/operations-2026-12-21.md)单列了真实 SecureCRT 窗口、纯回环、WSH 和 SDK 替身。不同构建的历史验收不自动沿用。
 # 桌面客户端测试与验收规范
 
 当前平台入口为 Windows Xshell/SecureCRT JScript 与 Mac SecureCRT 最小 Python 原生层。

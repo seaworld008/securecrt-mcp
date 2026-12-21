@@ -2,9 +2,34 @@ use sha2::{Digest, Sha256};
 
 /// Stable lowercase SHA-256 for audit records and operation fingerprints.
 pub(crate) fn sha256_hex(input: impl AsRef<[u8]>) -> String {
+    hex(Sha256::digest(input))
+}
+
+/// Bound diagnostic memory independently of the size of an installed image.
+pub(crate) fn file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    crate::reject_symlink(path)?;
+    anyhow::ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "expected a regular installation file"
+    );
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 32768];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hex(hasher.finalize()))
+}
+
+fn hex(bytes: impl IntoIterator<Item = u8>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(64);
-    for byte in Sha256::digest(input) {
+    for byte in bytes {
         result.push(HEX[(byte >> 4) as usize] as char);
         result.push(HEX[(byte & 0x0f) as usize] as char);
     }

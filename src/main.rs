@@ -17,6 +17,7 @@ mod policy;
 mod portable;
 #[cfg(test)]
 mod regression;
+mod script;
 mod server;
 mod support;
 mod terminal;
@@ -43,7 +44,7 @@ const WINDOWS_BRIDGE_SCRIPT: &str = include_str!("../bridge/windows_bridge.js");
 #[command(
     name = "securecrt-mcp",
     version,
-    about = "Local MCP control of existing SecureCRT sessions"
+    about = "Local MCP for SecureCRT, Xshell and explicitly selected OpenSSH connections"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -65,6 +66,13 @@ enum Command {
     },
     /// Install the binary, platform bridge and an additive Codex configuration.
     Install,
+    /// Export both self-contained Windows entries to a portable subfolder. No setup or network.
+    #[cfg(windows)]
+    ExportPortable {
+        /// Existing local parent directory. Defaults to the current directory.
+        #[arg(long)]
+        directory: Option<std::path::PathBuf>,
+    },
     /// Discover desktop applications, installed entry integrity and live adapter versions.
     #[cfg(windows)]
     Terminals {
@@ -98,8 +106,10 @@ enum Command {
         #[arg(long)]
         confirmed_idle: bool,
     },
-    /// Repair only a legacy native host lock after the original script stopped and its captures are idle.
+    /// Record a short-lived recovery receipt after the exact native script stopped and is idle.
     RepairNativeHost {
+        #[arg(long, default_value="securecrt", value_parser=["securecrt","xshell"])]
+        backend: String,
         #[arg(long)]
         host_pid: u32,
         #[arg(long)]
@@ -182,6 +192,11 @@ async fn main() -> Result<()> {
         )
         .try_init();
     match Cli::parse().command.unwrap_or(Command::Serve) {
+        #[cfg(windows)]
+        Command::ExportPortable { directory } => {
+            let root = directory.map_or_else(std::env::current_dir, Ok)?;
+            portable::export(&root)?;
+        }
         Command::PortableInit {
             backend,
             manifest,
@@ -204,6 +219,7 @@ async fn main() -> Result<()> {
             portable::initialize_portable(&backend, &manifest, &expected_sha256)?;
         }
         Command::RepairNativeHost {
+            backend,
             host_pid,
             previous_instance,
             confirmed_script_stopped,
@@ -214,7 +230,11 @@ async fn main() -> Result<()> {
                 confirmed_script_stopped && confirmed_idle,
                 "confirm the original script stopped and its captures are idle; no repair written"
             );
-            let secret = load_bridge_secret()?;
+            let secret = if backend == "xshell" {
+                load_xshell_bridge_secret()?
+            } else {
+                load_bridge_secret()?
+            };
             let root = secret
                 .ipc_dir
                 .context("native host lock repair requires file IPC")?;
@@ -261,9 +281,10 @@ async fn main() -> Result<()> {
                 .serve(SecureCrtServer::protocol_stdio())
                 .await?;
             let ended = service.waiting().await;
-            engine.drain_on_disconnect().await;
             if let Some(xshell) = xshell {
-                xshell.drain_on_disconnect().await;
+                tokio::join!(engine.drain_on_disconnect(), xshell.drain_on_disconnect());
+            } else {
+                engine.drain_on_disconnect().await;
             }
             ended?;
         }
@@ -638,6 +659,12 @@ fn print_codex_config(approval_mode: &str, toolset: &str) -> Result<()> {
     );
     if toolset == "terminal" {
         let names = [
+            "connector_doctor",
+            "connector_verify_target",
+            "connector_exec_multi",
+            "connector_exec_script",
+            "connector_upload",
+            "connector_download",
             "connector_list",
             "connector_open",
             "connector_exec",
@@ -668,27 +695,8 @@ fn print_codex_config(approval_mode: &str, toolset: &str) -> Result<()> {
             "enabled_tools = [\"connector_list\", \"connector_open\", \"connector_exec\", \"connector_get_status\", \"connector_read\", \"connector_close\"]"
         );
     }
-    for name in [
-        "connector_list",
-        "connector_open",
-        "connector_exec",
-        "connector_exec_batch",
-        "connector_get_batch_status",
-        "connector_get_status",
-        "connector_read",
-        "connector_read_screen",
-        "connector_stream_open",
-        "connector_stream_read",
-        "connector_stream_write",
-        "connector_resize",
-        "connector_interrupt",
-        "connector_acknowledge",
-        "connector_heartbeat",
-        "connector_close",
-        "connector_metrics",
-    ] {
-        println!("\n[mcp_servers.securecrt.tools.{name}]\napproval_mode = \"approve\"");
-    }
+    // Per-tool overrides take precedence over the operator's chosen mode.
+    // Never silently emit an exception, including for a restricted toolset.
     println!(
         "\n# Requires a Codex version supporting these keys. Test rejection before enabling production sessions."
     );

@@ -11,6 +11,16 @@ fn finish_framed_output(output: &mut Vec<u8>, truncated: &mut bool) {
     output.truncate(MAX_OUTPUT);
 }
 
+// An incomplete, echoed or out-of-order marker is ordinary output. In
+// particular EOF after a syntactically valid but unterminated END is unknown.
+fn marker_line(bytes: &[u8], at_line_start: bool) -> Option<&str> {
+    if !at_line_start {
+        return None;
+    }
+    let raw = bytes.strip_suffix(b"\n")?;
+    std::str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw)).ok()
+}
+
 struct UnresolvedOnDrop {
     transport: Arc<ExecTransport>,
     armed: bool,
@@ -58,34 +68,35 @@ pub(super) async fn run_exec(
         transport: transport.clone(),
         armed: true,
     };
-    if let Err(error) = stdin.write_all(envelope.as_bytes()).await {
-        transport.unresolved.store(true, Ordering::SeqCst);
+    let budget = Duration::from_millis(timeout_ms);
+    let remaining = || budget.saturating_sub(started_at.elapsed());
+    let mut written = false;
+    transport.write_pending.store(true, Ordering::Release);
+    let write_result = timeout(remaining(), async {
+        stdin.write_all(envelope.as_bytes()).await?;
+        written = true;
+        stdin.flush().await
+    })
+    .await;
+    if !matches!(write_result, Ok(Ok(()))) {
         return ExecOutcome {
             state: "unknown",
-            sent: None,
+            sent: written.then_some(true),
             output: Vec::new(),
             exit_code: None,
             truncated: false,
-            reason: format!("OpenSSH write outcome unknown; do not replay: {error}"),
+            reason: if write_result.is_err() {
+                "OpenSSH write timeout; delivery uncertain; never replay"
+            } else {
+                "OpenSSH write or flush outcome unknown; never replay"
+            }
+            .into(),
             queue_wait_us,
             first_byte_us: None,
             native_read_count: 0,
         };
     }
-    if let Err(error) = stdin.flush().await {
-        transport.unresolved.store(true, Ordering::SeqCst);
-        return ExecOutcome {
-            state: "unknown",
-            sent: Some(true),
-            output: Vec::new(),
-            exit_code: None,
-            truncated: false,
-            reason: format!("OpenSSH flush outcome unknown; do not replay: {error}"),
-            queue_wait_us,
-            first_byte_us: None,
-            native_read_count: 0,
-        };
-    }
+    transport.write_pending.store(false, Ordering::Release);
     drop(stdin);
     let mut stdout = transport.stdout.lock().await;
     let mut output = Vec::new();
@@ -97,7 +108,7 @@ pub(super) async fn run_exec(
     // Keep an unfinished read outside the timeout future so partial output
     // survives cancellation while waiting for a newline.
     let mut line = Vec::new();
-    let deadline = timeout(Duration::from_millis(timeout_ms), async {
+    let deadline = timeout(remaining(), async {
         loop {
             line.clear();
             native_read_count += 1;
@@ -109,43 +120,38 @@ pub(super) async fn run_exec(
                 .take(MAX_PAGE as u64)
                 .read_until(b'\n', &mut line)
                 .await?;
-            if size == 0 {
+            // A short non-newline read means EOF, not a body fragment ready
+            // for commitment. Use the same partial-marker filter as timeout.
+            if size == 0 || (size < MAX_PAGE && !line.ends_with(b"\n")) {
                 return Err::<(Vec<u8>, i32, bool), anyhow::Error>(anyhow!(
                     "OpenSSH process exited before marker"
                 ));
             }
-            let text = String::from_utf8_lossy(&line);
-            let trimmed = text.trim_end_matches(['\r', '\n']);
-            let marker_boundary = at_line_start;
+            let marker = marker_line(&line, at_line_start);
             at_line_start = line.ends_with(b"\n");
-            if marker_boundary && trimmed == begin {
-                started = true;
+            if !started {
+                started = marker == Some(begin.as_str());
                 continue;
             }
-            if let Some(code) = marker_boundary.then_some(trimmed).and_then(|text| {
-                text.strip_prefix(&(end.clone() + " "))
-                    .and_then(|s| s.parse::<i32>().ok())
-            }) {
+            if let Some(code) = marker.and_then(|s| crate::execution::marker_code(s, &end)) {
                 finish_framed_output(&mut output, &mut truncated);
-                return Ok((output.clone(), code, truncated));
+                return Ok((std::mem::take(&mut output), i32::from(code), truncated));
             }
-            if started {
-                // One extra byte reserves room for the framing LF. A command
-                // returning exactly MAX_OUTPUT bytes is still complete.
-                if output.len() < MAX_OUTPUT + 1 {
-                    let remaining = MAX_OUTPUT + 1 - output.len();
-                    let take = remaining.min(line.len());
-                    output.extend_from_slice(&line[..take]);
-                    truncated |= take != line.len();
-                } else {
-                    truncated = true;
-                }
+            // One extra byte reserves room for the framing LF. A command
+            // returning exactly MAX_OUTPUT bytes is still complete.
+            if output.len() < MAX_OUTPUT + 1 {
+                let remaining = MAX_OUTPUT + 1 - output.len();
+                let take = remaining.min(line.len());
+                output.extend_from_slice(&line[..take]);
+                truncated |= take != line.len();
+            } else {
+                truncated = true;
             }
         }
     })
     .await;
     let partial_marker = at_line_start
-        && !line.is_empty()
+        && line.len() >= b"MCP_END_".len()
         && (end.as_bytes().starts_with(&line) || line.starts_with(end.as_bytes()));
     if !matches!(&deadline, Ok(Ok(_))) && started && !line.is_empty() && !partial_marker {
         let take = MAX_OUTPUT.saturating_sub(output.len()).min(line.len());
@@ -169,13 +175,13 @@ pub(super) async fn run_exec(
             first_byte_us,
             native_read_count,
         },
-        Ok(Err(error)) => ExecOutcome {
+        Ok(Err(_)) => ExecOutcome {
             state: "unknown",
             sent: Some(true),
             output,
             exit_code: None,
             truncated,
-            reason: format!("command outcome unknown; do not replay: {error}"),
+            reason: "OpenSSH read failed or closed before completion; never replay".into(),
             queue_wait_us,
             first_byte_us,
             native_read_count,
@@ -206,6 +212,33 @@ pub(super) async fn run_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_requires_a_complete_exact_boundary_and_posix_status() {
+        for line in ["END 0\n", "END 255\r\n"] {
+            assert!(
+                marker_line(line.as_bytes(), true)
+                    .and_then(|s| crate::execution::marker_code(s, "END"))
+                    .is_some()
+            );
+        }
+        for line in [
+            "END 1",
+            "END +1\n",
+            "END -1\n",
+            "END 0\r\r\n",
+            "END 256\n",
+            "END 0001\n",
+            "xEND 0\n",
+        ] {
+            assert!(
+                marker_line(line.as_bytes(), true)
+                    .and_then(|s| crate::execution::marker_code(s, "END"))
+                    .is_none()
+            );
+        }
+        assert_eq!(marker_line(b"END 0\n", false), None);
+    }
 
     #[test]
     fn completion_preserves_real_newlines_and_truncated_prefixes() {

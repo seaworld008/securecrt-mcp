@@ -1,4 +1,4 @@
-//! Explicit migration of a stopped legacy native script; never release its
+//! Explicit recovery of a stopped native script; never release its
 //! retained OS handle, stop a terminal process, or alter SSH sessions.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -48,12 +48,14 @@ pub fn record(
     }
     let owner: Value = serde_json::from_slice(&fs::read(host.join("owner.json"))?)?;
     ensure!(
-        owner["bridge_instance"] == previous && owner["fenced"] != true,
-        "legacy native generation mismatch; no repair written"
+        owner["bridge_instance"] == previous,
+        "native generation mismatch; no repair written"
     );
     ensure!(
-        owner["capture_count"].as_u64().unwrap_or(0) == 0
-            && owner["unresolved_count"].as_u64().unwrap_or(0) == 0,
+        ["capture_count", "unresolved_count"].iter().all(|key| {
+            owner[*key].as_u64() == Some(0)
+                || (owner["fenced"] != true && owner.get(*key).is_none())
+        }),
         "original generation still has captures or uncertainty"
     );
     let heartbeat = owner["last_poll_ms"]
@@ -78,12 +80,13 @@ pub fn record(
             );
         }
     }
-    let receipt = json!({"confirmed_script_stopped":true,"confirmed_idle":true,"bridge_instance":previous,"host_pid":pid,"adapter_sha256":source,"expires_ms":now+60000});
-    // The consumer parses complete bounded JSON and fails closed while this
-    // explicit repair receipt is incomplete.
-    fs::write(&path, serde_json::to_vec(&receipt)?)?;
+    let receipt = json!({"confirmed_script_stopped":true,"confirmed_idle":true,"bridge_instance":previous,
+        "host_pid":pid,"adapter_sha256":source,"previous_last_poll_ms":heartbeat,"expires_ms":now+60000});
+    crate::installation::transaction::Transaction::run(|tx| {
+        tx.put(&path, &serde_json::to_vec(&receipt)?, false)
+    })?;
     Ok(
-        json!({"recorded":true,"host_pid":pid,"expires_ms":now+60000,"scope":"stopped legacy script only; reload the installed native entry within 60 seconds"}),
+        json!({"recorded":true,"host_pid":pid,"expires_ms":now+60000,"scope":"stopped script only; reload the installed native entry within 60 seconds"}),
     )
 }
 
@@ -138,6 +141,27 @@ mod tests {
         assert!(!host.join("legacy-stop.json").exists());
         assert!(record(&root, 123, &id, "source", true, true).unwrap()["recorded"] == true);
         assert!(host.join("legacy-stop.json").is_file());
+        for count in [json!(null), json!("0"), json!(-1), json!(1)] {
+            fs::write(
+                &owner,
+                serde_json::to_vec(&json!({"bridge_instance":id,"last_poll_ms":now-7000,
+                "fenced":true,"active":true,"capture_count":count,"unresolved_count":0}))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(record(&root, 123, &id, "source", true, true).is_err());
+        }
+        fs::write(
+            &owner,
+            serde_json::to_vec(&json!({"bridge_instance":id,"last_poll_ms":now-7000,
+            "fenced":true,"active":true,"capture_count":0,"unresolved_count":0}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(record(&root, 123, &id, "source", true, true).is_ok());
+        let saved: Value =
+            serde_json::from_slice(&fs::read(host.join("legacy-stop.json")).unwrap()).unwrap();
+        assert_eq!(saved["previous_last_poll_ms"], now - 7000);
         fs::remove_dir_all(&root).unwrap();
     }
 }

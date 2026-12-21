@@ -122,7 +122,68 @@ impl Service<RoleServer> for ProtocolService {
                 None,
             ));
         }
-        Service::<RoleServer>::handle_request(&self.0, request, context).await
+        let is_tool = matches!(&request, rmcp::model::ClientRequest::CallToolRequest(_));
+        if let rmcp::model::ClientRequest::CallToolRequest(call) = &request {
+            if call.params.name == "connector_open" {
+                let args = call.params.arguments.as_ref();
+                let mode = args.and_then(|a| a.get("mode")).and_then(|m| m.as_str());
+                let ssh = args
+                    .and_then(|a| a.get("backend"))
+                    .is_some_and(|b| b == "openssh");
+                if mode != Some("exec") && !(ssh && mode == Some("pty")) {
+                    let action = "Use mode=exec for a desktop tab. Only OpenSSH also supports pty. Inspect using connector_read_screen.";
+                    return Err(ErrorData::invalid_params(
+                        action,
+                        Some(serde_json::json!({
+                            "error_code":"invalid_open_mode","field":"mode","state":"rejected","sent":false,
+                            "requested":mode.filter(|m| matches!(*m, "observe" | "pty" | "shared" | "exclusive")),
+                            "allowed":if ssh {vec!["exec","pty"]} else {vec!["exec"]},
+                            "action":action,"automatic_retry":false
+                        })),
+                    ));
+                }
+            }
+        }
+        // rmcp removes the response route of a cancelled legacy request but
+        // does not drop its running handler. Observe the filtered request
+        // token here so a queued command cannot type after cancellation.
+        // A detached capture or SSH receipt remains owned by its Engine.
+        let cancellation = context.ct.clone();
+        let handler = Service::<RoleServer>::handle_request(&self.0, request, context);
+        let result = tokio::select! {
+            biased;
+            _=cancellation.cancelled(), if is_tool => {
+                return Err(ErrorData::invalid_request("Request cancelled. Inspect the original operation without replay.", None));
+            }
+            result=handler=>result,
+        };
+        // Serde may interpolate rejected values (including pasted commands) in errors.
+        // Keep our typed details, but never echo an invalid tool argument.
+        let invalid = match &result {
+            Err(error) => {
+                is_tool
+                    && error.data.is_none()
+                    && error.code == rmcp::model::ErrorCode::INVALID_PARAMS
+            }
+            Ok(rmcp::model::ServerResult::CallToolResult(tool)) if tool.is_error == Some(true) => {
+                tool.content.iter().any(|content| {
+                    content.as_text().is_some_and(|text| {
+                        text.text.starts_with("failed to deserialize parameters:")
+                    })
+                })
+            }
+            _ => false,
+        };
+        if invalid {
+            return Err(ErrorData::invalid_params(
+                "Invalid tool arguments. See tools/list for the input schema.",
+                Some(serde_json::json!({
+                    "error_code":"invalid_parameters","state":"rejected","sent":false,"automatic_retry":false,
+                    "action":"Check required fields, spelling and types in tools/list. See connector_doctor for numeric limits."
+                })),
+            ));
+        }
+        result
     }
     async fn handle_notification(
         &self,

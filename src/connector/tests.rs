@@ -33,6 +33,7 @@ fn guarded_params(command: &str) -> ConnectorExecParams {
     ConnectorExecParams {
         session_id: "openssh/guard-fixture".into(),
         command: command.into(),
+        expected_target: None,
         mode: None,
         expected_prompt: None,
         wait_for: None,
@@ -234,6 +235,95 @@ async fn openssh_timed_out_operation_can_be_queried_without_clearing_its_interlo
 
 #[cfg(unix)]
 #[tokio::test]
+async fn live_unknown_receipt_survives_pressure_until_explicit_inspection() {
+    let (manager, _) = guarded_fixture(
+        Default::default(),
+        crate::audit::AuditLog::new(false, false, std::path::PathBuf::new()),
+    )
+    .await;
+    let mut uncertain = guarded_params("sleep 0.3; printf finite-test");
+    uncertain.timeout_ms = Some(100);
+    uncertain.operation_id = Some("uncertain".into());
+    let original = manager.exec(uncertain.clone()).await.unwrap();
+    let id = original["command_id"].as_str().unwrap();
+    assert_eq!(original["requires_idle_ack"], true);
+
+    let mut other = guarded_params("printf bounded");
+    other.session_id = "openssh/second-fixture".into();
+    manager.sessions.lock().await.insert(
+        other.session_id.clone(),
+        Arc::new(Session {
+            id: other.session_id.clone(),
+            target: "local fixture, no SSH".into(),
+            mode: ConnectorMode::Exec,
+            created: Instant::now(),
+            transport: SessionTransport::Exec(local_transport()),
+        }),
+    );
+    for _ in 0..MAX_COMMANDS {
+        assert_eq!(manager.exec(other.clone()).await.unwrap()["exit_code"], 0);
+    }
+    assert_eq!(
+        manager.command_status(id).await.unwrap()["requires_idle_ack"],
+        true
+    );
+    assert_eq!(
+        manager.exec(uncertain.clone()).await.unwrap()["command_id"],
+        id
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    manager
+        .acknowledge(ConnectorAcknowledgeParams {
+            session_id: uncertain.session_id.clone(),
+            confirmed_idle: true,
+            screen_token: None,
+            expected_prompt: None,
+        })
+        .await
+        .unwrap();
+    let inspected = manager.command_status(id).await.unwrap();
+    assert_eq!(inspected["requires_idle_ack"], false);
+    assert_eq!(inspected["state"], "unknown");
+    assert_eq!(inspected["remote_termination_confirmed"], false);
+    manager.exec(other).await.unwrap();
+    assert!(manager.command_status(id).await.is_err());
+    assert!(manager.exec(uncertain).await.is_err());
+    assert_eq!(
+        manager.operation_command("uncertain").await.as_deref(),
+        Some(id)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_ssh_releases_the_cache_pin_without_claiming_idle_or_success() {
+    let (manager, _) = guarded_fixture(
+        Default::default(),
+        crate::audit::AuditLog::new(false, false, std::path::PathBuf::new()),
+    )
+    .await;
+    let mut uncertain = guarded_params("sleep 0.3");
+    uncertain.operation_id = Some("then-close".into());
+    uncertain.timeout_ms = Some(100);
+    let original = manager.exec(uncertain.clone()).await.unwrap();
+    assert_eq!(original["requires_idle_ack"], true);
+    manager
+        .close(ConnectorSessionParams {
+            session_id: uncertain.session_id.clone(),
+        })
+        .await
+        .unwrap();
+    let closed = manager.exec(uncertain).await.unwrap();
+    assert_eq!(closed["state"], "unknown");
+    assert_eq!(closed["session_closed"], true);
+    assert_eq!(closed["requires_idle_ack"], false);
+    assert_eq!(closed["idle_acknowledged"], false);
+    assert_eq!(closed["remote_termination_confirmed"], false);
+    assert_eq!(closed["command_id"], original["command_id"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn openssh_allowed_command_writes_a_private_audit_before_dispatch() {
     let path = std::env::temp_dir().join(format!("openssh-audit-{}.jsonl", Uuid::new_v4()));
     let (manager, _) = guarded_fixture(
@@ -318,6 +408,7 @@ fn local_transport() -> Arc<ExecTransport> {
         child: Mutex::new(child),
         command_lock: Mutex::new(()),
         unresolved: AtomicBool::new(false),
+        write_pending: AtomicBool::new(false),
     })
 }
 
@@ -395,6 +486,7 @@ async fn partial_end_marker_is_not_exposed_as_timeout_output() {
         child: Mutex::new(child),
         command_lock: Mutex::new(()),
         unresolved: AtomicBool::new(false),
+        write_pending: AtomicBool::new(false),
     });
     let value = run_exec(&transport, "fixture", 200).await;
     assert_eq!(value.state, "unknown");
@@ -480,6 +572,168 @@ async fn long_unterminated_lines_are_bounded_without_losing_completion() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn openssh_batch_is_bound_as_a_whole_and_stops_on_caller_cancellation() {
+    let (manager, transport) = guarded_fixture(
+        Default::default(),
+        crate::audit::AuditLog::new(false, false, Default::default()),
+    )
+    .await;
+    let mut p = ConnectorBatchParams {
+        session_id: "openssh/guard-fixture".into(),
+        commands: vec!["counter=1".into()],
+        operation_id: Some("original".into()),
+        on_error: None,
+        timeout_ms: Some(3000),
+        prefer_native_log: None,
+    };
+    let first = manager.batch(p.clone()).await.unwrap();
+    assert_eq!(first["state"], "completed");
+    assert_eq!(manager.batch(p.clone()).await.unwrap(), first);
+    p.commands.push("counter=2".into());
+    assert_eq!(
+        crate::fault::code(&manager.batch(p.clone()).await.unwrap_err().to_string()),
+        "operation_conflict"
+    );
+    assert_eq!(
+        run_exec(&transport, "printf %s \"$counter\"", 1000)
+            .await
+            .output,
+        b"1"
+    );
+    p.operation_id = Some("abort-batch".into());
+    p.commands[0] = "sleep 0.3; printf '中文'".into();
+    let worker = manager.clone();
+    let task = tokio::spawn(async move { worker.batch(p).await });
+    let id = timeout(Duration::from_secs(2), async {
+        loop {
+            let key = manager
+                .batch_status("abort-batch")
+                .ok()
+                .and_then(|v| v["pending_operation_id"].as_str().map(str::to_owned));
+            if let Some(key) = key {
+                if let Some(id) = manager.operation_command(&key).await {
+                    break id;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        manager.batch_status("abort-batch").unwrap()["state"],
+        "stopped"
+    );
+    let page = manager
+        .read(ConnectorReadParams {
+            command_id: id,
+            cursor: Some(0),
+            max_bytes: Some(4),
+            wait_ms: Some(2000),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["text"], "中");
+    assert_eq!(page["next_cursor"], 3);
+    assert_eq!(
+        run_exec(&transport, "printf %s \"$counter\"", 1000)
+            .await
+            .output,
+        b"1"
+    );
+}
+
+#[cfg(unix)]
+fn pipe_fixture(mut child: Child) -> Arc<ExecTransport> {
+    Arc::new(ExecTransport {
+        stdin: Mutex::new(child.stdin.take().unwrap()),
+        stdout: Mutex::new(BufReader::new(child.stdout.take().unwrap())),
+        child: Mutex::new(child),
+        command_lock: Mutex::new(()),
+        unresolved: AtomicBool::new(false),
+        write_pending: AtomicBool::new(false),
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_stalled_write_is_bounded_and_cannot_be_acknowledged_or_replayed() {
+    let transport = pipe_fixture(
+        Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let large = "a".repeat(2_000_000);
+    let r = timeout(Duration::from_secs(2), run_exec(&transport, &large, 150))
+        .await
+        .unwrap();
+    assert_eq!(r.state, "unknown");
+    assert_eq!(r.sent, None);
+    assert!(transport.write_pending.load(Ordering::Acquire));
+    let manager = test_manager();
+    manager.sessions.lock().await.insert(
+        "openssh/pipe".into(),
+        Arc::new(Session {
+            id: "openssh/pipe".into(),
+            target: "fixture".into(),
+            mode: ConnectorMode::Exec,
+            created: Instant::now(),
+            transport: SessionTransport::Exec(transport.clone()),
+        }),
+    );
+    let error = manager
+        .acknowledge(ConnectorAcknowledgeParams {
+            session_id: "openssh/pipe".into(),
+            confirmed_idle: true,
+            screen_token: None,
+            expected_prompt: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("incomplete_write"));
+    assert_eq!(
+        run_exec(&transport, "printf unexpected", 200).await.sent,
+        Some(false)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_end_before_begin_or_a_partial_line_cannot_establish_completion() {
+    let code = r#"import re,sys
+request=sys.stdin.readline()
+begin=re.search(r'MCP_BEGIN_[a-f0-9]+',request).group()
+end=re.search(r'MCP_END_[a-f0-9]+',request).group()
+print(end,'0')
+print(begin)
+print('partial')
+print(end,'0',end='')
+"#;
+    let transport = pipe_fixture(
+        Command::new("python3")
+            .args(["-I", "-S", "-c", code])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let r = run_exec(&transport, "printf harmless", 2000).await;
+    assert_eq!(r.state, "unknown");
+    assert_eq!(r.sent, Some(true));
+    assert_eq!(r.exit_code, None);
+    assert!(r.output.starts_with(b"partial"));
+    assert!(!String::from_utf8_lossy(&r.output).contains("MCP_END_"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn output_eviction_keeps_the_operation_ledger_and_never_replays() {
     let manager = test_manager();
     manager.sessions.lock().await.insert(
@@ -498,6 +752,7 @@ async fn output_eviction_keeps_the_operation_ledger_and_never_replays() {
         mode: None,
         expected_prompt: None,
         wait_for: None,
+        expected_target: None,
         operation_id: Some(format!("fixture-{index}")),
         timeout_ms: Some(1000),
         wait_ms: None,

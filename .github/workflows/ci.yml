@@ -38,6 +38,9 @@ jobs:
           node tests/run_node_tests.js "$binary"
           node tests/performance_smoke.js "$binary" --output performance-ci.json
       - run: node scripts/validate_repository.js
+      - name: Check the bilingual Pages build and release links
+        if: runner.os == 'Linux'
+        run: node tests/pages_smoke.js
       - name: Preserve tested native bundle for desktop acceptance
         uses: actions/upload-artifact@v7
         with:

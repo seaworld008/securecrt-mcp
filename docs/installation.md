@@ -2,7 +2,7 @@
 
 [简体中文](installation.md) · [English](installation.en.md) · [文档地图](README.md) · [Agent 安装提示词](agent-setup.md#中文提示词) · [Codex](clients/codex.md) · [Claude](clients/claude.md)
 
-Windows 新用户优先阅读[从这里开始](../START-HERE.md)：0.6.0 包提供保留结果窗口的安装入口、路径查看与两个终端的独立检查入口。下面保留完整的来源、配置和升级说明。
+Windows 打开 `Start.cmd`，用 1 或 2 安装并启动、3 仅安装、4 仅初始化、5 或 6 日常启动、7 查状态、8 离线导出。本文提到的单项启动器都在下载包的 `tools` 目录。见[从这里开始](../START-HERE.md)。
 
 本页介绍**当前 main**，并不适用于每一个已发布的 ZIP。桌面桥接沿用终端已有登录；OpenSSH 是需要显式选择并另行授权的独立连接。
 
@@ -10,7 +10,7 @@ Windows 新用户优先阅读[从这里开始](../START-HERE.md)：0.6.0 包提�
 
 ## 1. 选择并核验来源
 
-公开 **v0.5.2** 发布自 [`3c3489ba267008af2e7bdcc09b0f890c56feb71b`](https://github.com/seaworld008/securecrt-mcp/commit/3c3489ba267008af2e7bdcc09b0f890c56feb71b)，早于当前 `install` 命令和 Windows 自包含 JScript 入口。该旧版 ZIP 不含 `install.cmd` 或 `install.command`。它的历史 Windows Python 要求与当前 main 不同；若明确选择该版本，应使用包内配套版本文档。不要将其二进制与当前桥接文件混用。
+优先选择与客户端、平台和架构匹配的正式版。旧版按其随包说明使用，切勿跨版拼装程序和桥接。升级至 0.7.0 的脚本路径及助手接口变化见[迁移说明](releases/0.7.0.md)。
 
 选择一种来源：
 
@@ -50,7 +50,7 @@ Get-FileHash -Algorithm SHA256 .\PACKAGE.zip
 # 将 Hash 与 SHA256SUMS 或 PACKAGE.zip.sha256 中的对应条目比较。
 ```
 
-同时核验来源：摘要能发现字节不匹配，不能证明发布者身份。检查所选二进制的 `--help`、`--version` 和 ZIP 文件清单。仅在包内确实提供、且与二进制配套时使用 `install.cmd` / `install.command`。不要关闭系统防护或绕过安全提示；让用户按本地策略授权已核验的来源。
+同时核验来源：摘要能发现字节不匹配，不能证明发布者身份。检查所选二进制的 `--help`、`--version` 和 ZIP 文件清单。仅在包内确实提供、且与二进制配套时使用 `tools/install.cmd`、`install.command` 或 `install.sh`。不要关闭系统防护或绕过安全提示；让用户按本地策略授权已核验的来源。
 
 <a id="2-choose-the-application-directory-and-client"></a>
 
@@ -58,7 +58,7 @@ Get-FileHash -Algorithm SHA256 .\PACKAGE.zip
 
 默认应用目录在 Windows 为 `%USERPROFILE%\.securecrt-mcp`，在 macOS/Linux 为 `~/.securecrt-mcp`。可用 `SECURECRT_MCP_HOME` **绝对路径**覆盖默认值。初始化、桥接、诊断和每个 MCP 客户端必须使用同一目录。用 `paths` 获取实际路径，不猜测路径，也不公开配置秘密。
 
-**Windows 自定义目录** 请选择本机绝对路径，不要包含百分号。安装或初始化生成的固定入口已绑定应用目录，可以从此前已打开的终端加载。若终端中原有的 `SECURECRT_MCP_HOME` 与入口冲突，启动会停止。ZIP 根目录的独立脚本仍使用终端进程环境或默认目录。macOS 脚本从脚本文件旁加载 `bridge.json`。
+**Windows 自定义目录** 请选择本机绝对路径，不要包含百分号。安装或初始化生成的固定入口已绑定应用目录，可以从此前已打开的终端加载。若终端中原有的 `SECURECRT_MCP_HOME` 与入口冲突，启动会停止。按需导出的独立脚本使用终端进程环境或默认目录。macOS 脚本从脚本文件旁加载 `bridge.json`。
 
 下面的示例需要先替换路径。`/absolute/path` 与 `C:\Tools` 只是占位符，不是指定安装位置。
 
@@ -139,7 +139,7 @@ Windows 新建 SecureCRT 窗口使用厂商的 [脚本启动参数](https://www.
 | macOS SecureCRT | `<app-home>/mcp-securecrt.py` | SecureCRT 能加载的 Python 引擎；仅使用标准库 |
 | 可选 OpenSSH | 无桌面脚本；显式选择 `openssh` 后端 | 系统 OpenSSH + 另行授权的连接 |
 
-Windows 托管入口校验并调用已安装的程序，启动时无需解码完整安装包。ZIP 根目录和 `init` 生成的独立入口保留内嵌程序。优先使用 `paths` 打印的入口。
+Windows 托管入口校验并调用已安装的程序，启动时无需解码完整安装包。优先使用 `paths` 打印的入口。`init` 生成自包含的目录绑定脚本。若需随身携带的单文件入口，在新的本地目录运行 `securecrt-mcp.exe export-portable`。也可传 `--directory` 指向已有的绝对本地父目录。`portable` 子目录中生成两份带内嵌程序的 JScript，保留已有自定义文件。
 
 目标终端空闲且已获准加载桥接时，选择 **Script → Run**，加载打印出的入口。SecureCRT 每个进程只需一个脚本，覆盖其中已连接的 Tab。重复启动会保留原实例。当前 Windows 桥接正常停止使用 `stop-securecrt.cmd` / `stop-xshell.cmd`，先确认没有运行中或未决命令，再选择明确实例；输入 `0` 取消选择。正常停止保留 SSH 登录。旧桥接或 macOS 原生取消须回到最初启动脚本的 Tab，选择 **Script → Cancel**；取消不能证明远端工作已结束。Xshell 以实际原生发现/实例范围为准，不要假设覆盖所有窗口。
 
@@ -181,18 +181,22 @@ Windows 托管安装可运行 `check-update.cmd` 查询最新稳定版。`update
 
 Windows `install` 遇到正在运行的二进制被锁定时，会按新二进制 SHA-256 并排安装，并仅将原 `securecrt` MCP 的 command 更新为新绝对路径，保留审批、工具限制和其他配置。正在运行的旧进程保持不动，重新加载客户端后才使用新程序；旧版本不会自动删除。Claude-only 不会自动迁移注册路径，需在核验后自行更新。
 
-替换磁盘文件不会重新加载运行中的脚本。在已授权的空闲边界正常停止当前 Windows 桥接（旧桥接或 macOS 通过原生菜单取消），加载固定入口，重启 MCP，运行 doctor 并重新发现/绑定目标。旧句柄失效。未决工作应先检查原 Tab，再考虑取消或恢复。见[排障](troubleshooting.md)和[桌面验收](desktop-acceptance.md)。
+升级后核对所有启动入口，包括 `stop-securecrt.cmd` 和 `stop-xshell.cmd`。安装器将精确匹配的旧停止脚本模板迁移到所选二进制，保留自定义停止脚本并提示人工核对。
+
+1. 逐一核对原窗口和原客户端。先处理活动任务与未决操作，在私下记下原实例。替换磁盘文件不会重载内存中的桥接或现有 MCP 进程。
+2. 在已授权并确认空闲的窗口，优先正常停止支持此操作的 Windows 桥接，含 v0.5.7。使用 `stop-native-host --backend securecrt --choose --confirmed-idle` 时仅选择核验过的实例。Xshell 使用 `--backend xshell`。保留终端窗口与 SSH 登录。不支持正常停止的旧脚本和 Mac 由操作者在原界面停脚本。
+3. 在每个要使用的窗口加载相应入口。管理员窗口由操作者在同权限的界面手动处理。核对未决工作后逐个重载相关 MCP 客户端，对照 `tools/list`、CLI doctor 和[连接器诊断](operations.md)。重新发现和绑定，旧标识不能跨进程移用。见[排障](troubleshooting.md)和[桌面验收](desktop-acceptance.md)。
 
 ## Windows 原生脚本取消与旧锁迁移
 
-新 Windows 桥接用短暂文件互斥和带代次的 owner 记录保护同一终端宿主，不在原生接收循环中持有锁文件。界面取消空闲脚本后可以重新加载；暂停但仍有捕获或未决工作时拒绝抢占。旧代次恢复运行后会在再次发送前检查 owner，失去所有权就停止，不清理新代次的终端状态。5 秒心跳宽限仅用于确认无捕获、无未决工作的空闲代次。
+Windows 桥接通过短暂文件互斥，按宿主进程和脚本代次记录所有权。正常停止会标记原代次退出。5 秒心跳间隔可能由休眠、弹窗或脚本暂停造成，只表示最早可申请人工修复的时间。同一进程不能静默接管其他活动代次。旧脚本恢复后须先核对所有权才可发送。PID 重用须有不同进程启动时间的证据或人工核实。
 
-某些旧 SecureCRT 引擎在界面 Cancel 后跳过脚本 finally，并保留旧 lease 文件句柄。只在已通过真实界面取消旧脚本、检查原测试标签页空闲且确认没有未决捕获后，才使用显式迁移：
+原生取消可能跳过清理。仅在操作者已核实原脚本确实停止、原标签空闲且无采集或未决任务后，才考虑手工修复。下例用于 SecureCRT，核实是 Xshell 时须选择 `--backend xshell`。
 
 ```powershell
-securecrt-mcp repair-native-host --host-pid VERIFIED_NATIVE_PID --previous-instance VERIFIED_OLD_INSTANCE --confirmed-script-stopped --confirmed-idle
+securecrt-mcp repair-native-host --backend securecrt --host-pid VERIFIED_NATIVE_PID --previous-instance VERIFIED_OLD_INSTANCE --confirmed-script-stopped --confirmed-idle
 ```
 
-参数必须来自原宿主的诊断，不猜测。修复只写有效期 60 秒、绑定旧代次/宿主/当前源码的迁移回执；在此期间通过实际界面加载安装入口。不会关闭旧文件句柄、终止终端或重新登录 SSH。活跃、未决、代次不符及链接路径都拒绝。升级文件本身不会重载运行中的原生脚本。
+参数必须来自原宿主的诊断，不猜测。修复只写有效期 60 秒、绑定旧代次、最后一次心跳值、宿主 PID 与当前源码的迁移回执；在此期间通过实际界面加载安装入口。不会关闭旧文件句柄、终止终端或重新登录 SSH。活跃、未决、代次不符及链接路径都拒绝。升级文件本身不会重载运行中的原生脚本。
 
 owner 状态无法读取或写入时停止并要求检查原终端，不从损坏/缺失的记录推断空闲。锁文件只是短临界区，不能用清理 owner 文件来强行解除远端命令的不确定状态。

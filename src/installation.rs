@@ -216,7 +216,49 @@ pub(crate) fn version_tuple(s: &str) -> Result<[u64; 3]> {
 }
 
 #[cfg(windows)]
-fn install_launchers(tx: &mut Transaction, root: &Path, exe: &Path) -> Result<()> {
+fn stop_launcher(backend: &str, home: &str, program: &str) -> String {
+    format!(
+        r#"@echo off
+setlocal DisableDelayedExpansion
+set "SECURECRT_MCP_HOME={home}"
+chcp 65001 >nul
+cd /d "%~dp0"
+if not exist "{program}" goto missing
+echo Confirm no command is running or unresolved before stopping the bridge.
+choice /c YN /n /m "Stop the idle bridge? [Y/N] "
+if errorlevel 2 exit /b 0
+if errorlevel 1 goto confirmed
+exit /b 1
+:confirmed
+"{program}" stop-native-host --backend {backend} --choose --confirmed-idle
+set "mcp_exit=%errorlevel%"
+if not "%mcp_exit%"=="0" goto failed
+echo.
+echo Stop request finished. Review the result above; SSH connections remain open.
+echo Read START-HERE.md for the next step.
+pause
+exit /b 0
+:missing
+echo Missing securecrt-mcp.exe. Extract the complete ZIP first.
+set "mcp_exit=2"
+:failed
+echo.
+echo Bridge was not confirmed stopped. Inspect its state; do not retry an unknown result.
+echo Keep the error above. See START-HERE.md for troubleshooting.
+pause
+exit /b %mcp_exit%
+"#
+    )
+    .replace('\n', "\r\n")
+}
+
+#[cfg(windows)]
+fn install_launchers(
+    tx: &mut Transaction,
+    root: &Path,
+    exe: &Path,
+    prior: Option<&Installed>,
+) -> Result<()> {
     let relative = exe.strip_prefix(root)?.display().to_string();
     ensure!(
         relative
@@ -224,6 +266,40 @@ fn install_launchers(tx: &mut Transaction, root: &Path, exe: &Path) -> Result<()
             .all(|b| b.is_ascii_alphanumeric() || b"\\\\-./".contains(&b)),
         "unexpected launcher target"
     );
+    // All launchers follow the selected digest path when the original image
+    // is locked. Migrate only exact historical templates, preserving user edits.
+    let default = root.join("bin").join(binary_name());
+    let previous = prior.map(|receipt| receipt.path(root)).transpose()?;
+    for backend in ["securecrt", "xshell"] {
+        let path = root.join(format!("stop-{backend}.cmd"));
+        let updated = stop_launcher(backend, "%~dp0", &format!("%~dp0{relative}"));
+        if let Some(old) = read_optional(&path)? {
+            let known = [Some(&default), previous.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|exe| {
+                    let relative = exe
+                        .strip_prefix(root)
+                        .expect("managed binary is under root");
+                    old == stop_launcher(backend, &root.to_string_lossy(), &exe.to_string_lossy())
+                        .as_bytes()
+                        || old
+                            == stop_launcher(
+                                backend,
+                                "%~dp0",
+                                &format!("%~dp0{}", relative.display()),
+                            )
+                            .as_bytes()
+                });
+            if !known && old != updated.as_bytes() {
+                eprintln!(
+                    "Custom stop launcher preserved. Verify the selected binary before using stop-{backend}.cmd."
+                );
+                continue;
+            }
+        }
+        tx.put(&path, updated.as_bytes(), false)?;
+    }
     for (name, args) in [
         ("start-securecrt", "start --backend securecrt --interactive"),
         ("start-xshell", "start --backend xshell --interactive"),
@@ -358,7 +434,7 @@ fn setup(register: bool, force: bool) -> Result<()> {
                 false,
             )?;
             #[cfg(windows)]
-            install_launchers(tx, &root, dest)?;
+            install_launchers(tx, &root, dest, prior.as_ref())?;
             tx.config(path, updated.as_bytes())?;
         }
         Ok(destination)
@@ -428,6 +504,49 @@ mod tests {
         drop(lock);
         fs::remove_dir_all(directory).unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn stop_launchers_follow_locked_build_and_preserve_custom_edits() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let old = root.join("bin").join(binary_name());
+        let current = Installed {
+            version: "0.6.0".into(),
+            sha256: digest::sha256_hex("new"),
+            side_by_side: true,
+        };
+        let exe = current.path(&root).unwrap();
+        let crt = root.join("stop-securecrt.cmd");
+        let xsh = root.join("stop-xshell.cmd");
+        let legacy = stop_launcher("securecrt", &root.to_string_lossy(), &old.to_string_lossy());
+        fs::write(&crt, &legacy).unwrap();
+        fs::write(&xsh, b"operator custom stop").unwrap();
+        let changed = Transaction::run(|tx| install_launchers(tx, &root, &exe, None))
+            .unwrap()
+            .1;
+        assert_eq!(changed, 6);
+        let text = fs::read_to_string(&crt).unwrap();
+        assert!(
+            text.contains(&current.sha256)
+                && text.contains("choice /c YN")
+                && text.contains("--choose --confirmed-idle")
+        );
+        assert_eq!(fs::read_to_string(&xsh).unwrap(), "operator custom stop");
+        assert_eq!(
+            Transaction::run(|tx| install_launchers(tx, &root, &exe, Some(&current)))
+                .unwrap()
+                .1,
+            0
+        );
+        let failed = Transaction::run(|tx| -> Result<()> {
+            install_launchers(tx, &root, &old, Some(&current))?;
+            anyhow::bail!("late failure")
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&crt).unwrap(), text);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn config_preserves_comments_and_operator_approval() {
         let app_root = std::env::temp_dir().join("securecrt-mcp-install-test-root");

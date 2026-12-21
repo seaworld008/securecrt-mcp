@@ -1,8 +1,12 @@
-# Windows 安装和启动
+# 从这里开始
 
 [English](START-HERE.en.md) · [完整安装说明](docs/installation.md)
 
-从 [GitHub 正式版](https://github.com/seaworld008/securecrt-mcp/releases/latest) 选择 Windows x64，核对来源和 `SHA256SUMS` 后完整解压。使用平时运行终端和 Codex 的 Windows 账号。电脑需要已安装并获许可的 SecureCRT 或 Xshell。无需额外安装 Python、Node 或 Rust。
+从 [GitHub 正式版](https://github.com/seaworld008/securecrt-mcp/releases/latest) 选择系统和架构，核对来源和 `SHA256SUMS` 后完整解压到新目录。
+
+**macOS 与 Linux** 在解压目录用 `./securecrt-mcp install` 接入 Codex。仅使用其他客户端时用 `./securecrt-mcp init`，再注册 `serve`。macOS 的 SecureCRT 从菜单加载 `paths` 列出的 `mcp-securecrt.py`。Linux 可显式选择 OpenSSH。详见[安装和升级](docs/installation.md)。
+
+**Windows x64** 双击 `Start.cmd`。Codex 用户选 1 接入 SecureCRT、2 接入 Xshell 或 3 仅安装。Claude 等客户端选 4。已有安装选 5 或 6 启动、7 查状态，0 退出。下面提到的单项 `.cmd` 都在 `tools` 目录。使用平时运行终端和 Codex 的 Windows 账号。电脑需要已安装并获许可的 SecureCRT 或 Xshell。无需额外安装 Python、Node 或 Rust。
 
 ## 第一次使用 Codex
 
@@ -30,6 +34,10 @@
 | 正常停止一个已确认空闲的桥接 | `stop-securecrt.cmd` 或 `stop-xshell.cmd` |
 
 **每个终端进程独立管理。** 同一 SecureCRT 进程内增减标签后重新调用 `connector_list`。新开的独立进程需要再点启动入口，已在线的同版桥接直接复用。关闭后再打开的同名窗口需要重新绑定，不能沿用旧句柄。Xshell 只列出原生接口能确认的当前或具名会话，未保存的同名标签可能无法单独区分。
+
+## 需要独立脚本时
+
+选 8 或在新目录下运行 `securecrt-mcp.exe export-portable`，在 `portable` 子目录离线生成 `mcp-securecrt.js` 和 `mcp-xshell.js`。不用联网，不改应用配置。再次运行会核对已有文件，遇到差异时停止。请保留自定义文件并换新目录。独立脚本读取终端进程继承的应用目录，托管用户优先使用 `show-paths.cmd` 打印的入口。
 
 ## 菜单加载与故障处理
 

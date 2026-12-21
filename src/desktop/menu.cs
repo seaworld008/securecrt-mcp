@@ -36,6 +36,23 @@ public static class TerminalMenu {
         var name=new StringBuilder(64);
         return GetClassName(window,name,name.Capacity)>0 && name.ToString()==expected;
     }
+    // The custom-drawn Script popup can survive UIA Invoke. Its own close
+    // message is allowed only for this exact popup and toolbar hierarchy.
+    // Never direct a close at the terminal, a tab, a dialog or a menu item.
+    public static bool CollapseScriptPopup(IntPtr main,IntPtr menu,IntPtr bar,uint expected) {
+        uint mainPid,menuPid,barPid;
+        if(main==menu || main==bar || menu==bar || main==IntPtr.Zero || menu==IntPtr.Zero ||
+           bar==IntPtr.Zero || !IsClass(main,"VanDyke Software - SecureCRT") ||
+           !IsWindowEnabled(main) || !IsWindowEnabled(menu) || !IsChild(menu,bar) ||
+           GetWindowThreadProcessId(main,out mainPid)==0 || mainPid!=expected ||
+           GetWindowThreadProcessId(menu,out menuPid)==0 || menuPid!=expected ||
+           GetWindowThreadProcessId(bar,out barPid)==0 || barPid!=expected)return false;
+        var name=new StringBuilder(192);
+        if(GetClassName(bar,name,name.Capacity)==0 || !name.ToString().StartsWith("BCGPToolBar:"))return false;
+        name.Length=0;
+        if(GetClassName(menu,name,name.Capacity)==0 || !name.ToString().StartsWith("Afx:"))return false;
+        return PostMessage(menu,0x0010,IntPtr.Zero,IntPtr.Zero);
+    }
     // Classic file pickers sometimes lack an InvokePattern. Only the IDOK
     // button of the new, owned picker is eligible. No global input.
     public static bool AcceptPicker(IntPtr owner,IntPtr dialog,IntPtr button,uint expected){

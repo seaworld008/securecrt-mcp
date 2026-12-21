@@ -77,19 +77,26 @@ screen reader into a native PTY claim.
 
 | Operation | SecureCRT | Xshell | OpenSSH exec | OpenSSH PTY |
 | --- | --- | --- | --- | --- |
-| `connector_list` | yes | `.xsh` names under current session folder; single-process probing | active local sessions | active local sessions |
+| `connector_doctor` | redacted instance status | redacted instance status | local manager counts | local manager counts |
+| `connector_list` | process and live tab | per-instance name probes | active local sessions | active local sessions |
 | `connector_open` | attach existing tab | attach/select named tab | persistent `ssh -T` | persistent `ssh -tt` |
-| `connector_exec` | yes | yes | yes | no |
+| `connector_exec` | optional one-use `expected_target` | no strict binding | explicit connection only | no |
+| `connector_verify_target` | matching adapter, explicit authorized probe | no | no | no |
+| `connector_exec_multi` | fixed checks on verified attachments | no | no | no |
+| `connector_exec_script` | restricted POSIX spelling and verified target | no | restricted script and explicit destination | no |
+| `connector_upload` / `connector_download` | no | no | private POSIX directory and explicit destination | no |
 | `connector_exec_batch` | yes | yes | yes | no |
 | `connector_read_screen` | yes | yes | no | use stream read |
 | `connector_stream_*` | capability denied | capability denied | capability denied | yes |
-| `connector_interrupt` | command ID | command ID | session ID or command ID | session ID |
+| `connector_interrupt` | current command ID | current command ID | unresolved session ID with a complete write | session ID |
 | `connector_acknowledge` | fresh screen token | fresh screen token | confirmed idle session | session state |
 | `connector_close` | release attachment | release attachment | close process | close process |
 
 The MCP schema contains `connector_read_screen` and `connector_heartbeat` so
 screen-backed adapters do not need a private prefix. Capability errors are
 returned explicitly when an operation is not valid for a backend.
+
+See [Jump hosts and receipt recovery](operations.en.md) for the full examples. These capabilities were added in v0.7.0. Require `tools/list` and the selected instance's matching source. New checks never fall back to `connector_exec` without a guard.
 
 ## Session identity
 
@@ -109,7 +116,7 @@ SecureCRT reuses the logged-in tab through the protocol-2 in-process bridge. It
 has screen context, per-session captures, attachments, interruption and idle
 acknowledgement, but no native PTY.
 
-Xshell and Windows SecureCRT share `bridge/windows_bridge.js`. Generated self-contained `mcp-xshell.js` / `mcp-securecrt.js` entries embed the matching Rust binary. The system JScript host exposes native COM APIs; Python bindings, pywin32 and interpreter registration are removed. [Install](installation.md) deploys fixed entries and additive Codex configuration without changing PATH.
+Xshell and Windows SecureCRT share `bridge/windows_bridge.js`. The ZIP carries a single executable. The offline `export-portable` command generates the two self-contained scripts from that executable. Managed `mcp-xshell.js` and `mcp-securecrt.js` entries refer to the selected installed binary. The system JScript host exposes native COM APIs. [Install](installation.en.md) deploys fixed entries and additive Codex configuration without changing PATH.
 
 Each native Windows process owns an authenticated private file-IPC registry. Rust routes attachments to their original live instance and does not substitute another instance after timeout, publication gaps or ambiguous responses. Xshell enumerates names through native APIs and `.xsh` filename indexing; unsaved/unlisted tabs are not silently claimed. Source identity and observed send/read interfaces are reported separately.
 

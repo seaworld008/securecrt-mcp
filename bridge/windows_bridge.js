@@ -1,6 +1,6 @@
 // Windows Active Scripting bridge. ES3 only; native APIs stay on the host thread.
 // This module is also exercised with deterministic native API fixtures.
-var MCP_WINDOWS_VERSION = "0.6.0";
+var MCP_WINDOWS_VERSION = "0.7.0";
 function mcpFail(message) { throw String(message); }
 function mcpError(e) { return String(e.description || e.message || e) + (e.number ? " ("+e.number+")" : ""); }
 function mcpNow() { return new Date().getTime(); }
@@ -122,8 +122,8 @@ function McpWindowsAdapter(host, backend, instance, runtime, sourceHash) {
     this.host=host;this.backend=backend;this.instance=instance;this.runtime=runtime || {};
     this.sourceHash=sourceHash;this.sessions={};this.attachments={};this.tokens={};this.captures={};this.unresolved={};
     this.owner="legacy";this.deadline=0;this.sent=false;this.counter=0;
-    this.events=[];this.stage="created";this.observedApis={};
-    this.metrics={requests:0,native_reads:0,context_rejections:0};
+    this.events=[];this.stage="created";this.observedApis={};this.lastClock=mcpNow();
+    this.metrics={requests:0,native_reads:0,context_rejections:0,expired_probes:0};
 }
 McpWindowsAdapter.prototype.unique=function(kind) { return this.instance+"/"+kind+"/"+(++this.counter); };
 McpWindowsAdapter.prototype.record=function(event,capture,detail) {
@@ -181,25 +181,33 @@ McpWindowsAdapter.prototype.rollingFrame=function(c,s,row) {
     c.frameMode=true;c.frameText=owned;
     return {handled:true,overflow:false,text:text};
 };
-McpWindowsAdapter.prototype.input=function(entry) {
+McpWindowsAdapter.prototype.input=function(entry,sample) {
     var s=this.screenObject(entry);
     for(var attempt=0;attempt<4;attempt++) {
-        var r=Number(s.CurrentRow),cols=Number(s.Columns),line=mcpTrim(this.get(s,r,1,r,cols)),c=Number(s.CurrentColumn);
-        if(r==Number(s.CurrentRow) && cols==Number(s.Columns)) return {current_line:line,cursor_row:r,cursor_column:c,columns:cols};
+        var r=Number(s.CurrentRow),cols=Number(s.Columns),raw=this.get(s,r,1,r,cols),c=Number(s.CurrentColumn);
+        if(r==Number(s.CurrentRow) && cols==Number(s.Columns)) {
+            // Only a complete single-width prefix has a safe byte-for-cell
+            // mapping. Never synthesize spaces or slice a wide prompt.
+            if(sample && this.backend=="securecrt") {
+                sample.row=r;sample.column=c;
+                sample.anchor=c>1 && raw.length>=c-1 && /^[\x20-\x7e]+$/.test(raw)?raw.substring(0,c-1):null;
+            }
+            return {current_line:mcpTrim(raw),cursor_row:r,cursor_column:c,columns:cols};
+        }
     }
     mcpFail("unstable_screen: rendering changed during input snapshot; nothing sent");
 };
 McpWindowsAdapter.prototype.sameInput=function(a,b) { return mcpJson(a)==mcpJson(b); };
 // SecureCRT renumbers live Tab objects when a sibling is moved or closed.
 // Keep the native reference, never reacquire an attachment by slot or caption.
-McpWindowsAdapter.prototype.refreshTab=function(entry,checkEndpoint) {
+McpWindowsAdapter.prototype.refreshTab=function(entry,checkEndpoint,count) {
     if(entry.invalid) return false;
     try {
         var index=Number(entry.tab.Index);
-        if(!entry.tab.Session.Connected || index<1 || index%1!==0 || index>Number(this.host.GetTabCount()) ||
+        if(!entry.tab.Session.Connected || index<1 || index%1!==0 || index>(count==null?Number(this.host.GetTabCount()):count) ||
            String(entry.tab.Caption)!=entry.caption ||
            (checkEndpoint && mcpJson(this.metadata(entry.tab))!=mcpJson(entry.metadata))) entry.invalid=true;
-        if(!entry.invalid) entry.index=index;
+        if(!entry.invalid) {entry.index=index;entry.lastObserved=mcpNow();}
     } catch(error) { entry.invalid=true; }
     return !entry.invalid;
 };
@@ -229,7 +237,13 @@ McpWindowsAdapter.prototype.session=function(id,retained) {
     }
     e.expires=mcpNow()+120000;return e;
 };
-McpWindowsAdapter.prototype.capabilities=function() { var c=["session_leases","screen_tokens","attachments","prepare_and_begin","per_session_capture","interrupt","ack_fresh_view","poll_bulk","file_ipc","restore_prompt","graceful_stop"];if(this.captureFiles)c.push("native_log_capture");return c; };
+McpWindowsAdapter.prototype.capabilities=function() {
+    var c=["session_leases","screen_tokens","attachments","prepare_and_begin","per_session_capture",
+        "interrupt","ack_fresh_view","poll_bulk","file_ipc","restore_prompt","graceful_stop","initial_poll"];
+    if(this.captureFiles)c.push("native_log_capture");
+    if(this.backend=="securecrt")c.push("checked_begin");
+    return c;
+};
 McpWindowsAdapter.prototype.ping=function() {
     var apis={},apiErrors={},names=this.backend=="xshell"?
         ["xsh.Session.Connected","xsh.Session.SelectTabName","xsh.Session.SessionName","xsh.Session.TabText","xsh.Session.Sleep","xsh.Screen.Get","xsh.Screen.CurrentRow","xsh.Screen.CurrentColumn","xsh.Screen.Rows","xsh.Screen.Columns","xsh.Screen.Synchronous","xsh.Screen.Send","xsh.Screen.WaitForStrings"]:
@@ -276,7 +290,7 @@ McpWindowsAdapter.prototype.list=function() {
         if(!id) id=self.unique("session");
         if(!mcpOwn(self.sessions,id) && mcpCount(self.sessions)>=128) mcpFail("session_limit");
         var e={metadata:metadata,expires:mcpNow()+120000,tab:tab,index:index,caption:tab?String(tab.Caption):null};
-        if(self.backend=="securecrt" && self.sessions[id]) { e=self.sessions[id];e.expires=mcpNow()+120000; }
+        if(self.sessions[id]) { e=self.sessions[id];e.expires=mcpNow()+120000; }
         self.sessions[id]=e;
         var value={id:id,session_id:id,connected:true,lease_expires_ms:e.expires,capabilities:self.capabilities()};
         for(var key in metadata) if(mcpOwn(metadata,key)) value[key]=metadata[key];
@@ -285,13 +299,13 @@ McpWindowsAdapter.prototype.list=function() {
     }
     if(this.backend=="securecrt") {
         var liveByIndex={};
+        this.stage="read crt.GetTabCount";var count=Number(this.host.GetTabCount());this.observedApis["crt.GetTabCount"]=true;
         for(var sid in this.sessions) if(mcpOwn(this.sessions,sid)) {
             var heldEntry=this.sessions[sid];
-            if(!this.refreshTab(heldEntry,true)) continue;
+            if(!this.refreshTab(heldEntry,true,count)) continue;
             if(mcpOwn(liveByIndex,heldEntry.index)) mcpFail("unstable_screen: tab identities changed during enumeration");
             liveByIndex[heldEntry.index]=sid;
         }
-        this.stage="read crt.GetTabCount";var count=Number(this.host.GetTabCount());this.observedApis["crt.GetTabCount"]=true;
         for(var i=1;i<=count;i++) {
             this.stage="read crt.GetTab("+i+")";var tab=this.host.GetTab(i);this.observedApis["crt.GetTab"]=true;
             this.stage="read tab.Session.Connected (tab "+i+")";
@@ -328,7 +342,7 @@ McpWindowsAdapter.prototype.list=function() {
     }
     return {bridge_instance:this.instance,enumeration:this.backend=="xshell"?"named_files":"tabs",sessions:out,capabilities:this.capabilities(),discovery:{errors:errors}};
 };
-McpWindowsAdapter.prototype.readScreen=function(id) {
+McpWindowsAdapter.prototype.frame=function(id) {
     var e=this.session(id),s=this.screenObject(e),previous=null,value,text,first,last;
     for(var attempt=0;attempt<4;attempt++) {
         var r=Number(s.CurrentRow),cols=Number(s.Columns);
@@ -339,16 +353,40 @@ McpWindowsAdapter.prototype.readScreen=function(id) {
         previous=frame;this.yieldHost(10);this.session(id);
     }
     if(attempt==4) mcpFail("unstable_screen: wait for a stable frame; nothing sent");
+    this.session(id);
+    value.text=text;value.rows=last-first+1;value.session=id;
+    return value;
+};
+McpWindowsAdapter.prototype.digestFrame=function(view) {
+    return mcpSha256(view.text+"\x00"+mcpJson([view.current_line,view.cursor_row,view.cursor_column,view.rows,view.columns]));
+};
+McpWindowsAdapter.prototype.readScreen=function(id) {
+    var value=this.frame(id),e=this.sessions[id],token=this.unique("screen");
+    var digest=this.digestFrame(value);
+    if(e.proof && (e.proof.expires<=mcpNow() || e.proof.digest!=digest)) e.proof=null;
+    value.probe_frame_unchanged=!!(e.proof && e.proof.owner==this.owner);
     for(var tk in this.tokens) if(mcpOwn(this.tokens,tk) && (this.tokens[tk].session==id || mcpNow()>this.tokens[tk].expires)) delete this.tokens[tk];
-    var token=this.unique("screen"),digest=mcpSha256(text+"\x00"+value.cursor_row+":"+value.cursor_column);
-    this.tokens[token]={session:id,digest:digest,expires:mcpNow()+30000};
-    value.text=text;value.rows=last-first+1;value.session=id;value.screen_token=token;
+    this.tokens[token]={session:id,owner:this.owner,digest:digest,expires:mcpNow()+30000};
+    value.screen_token=token;
+    value.context_warning="Sampled input and configured endpoint cannot authenticate a nested shell.";
     value.token_expires_ms=mcpNow()+30000;value.session_lease_expires_ms=e.expires;value.configured_endpoint=e.metadata;value.unresolved=this.unresolved[id] || null;
     value.active_capture=null;value.restore_prompt_available=false;
     for(var cid in this.captures) if(mcpOwn(this.captures,cid) && this.captures[cid].session==id) value.active_capture={capture_id:cid,completion_marker_observed:!!this.captures[cid].completionObserved};
     for(var aid in this.attachments) if(mcpOwn(this.attachments,aid)) {
         var attached=this.attachments[aid];
-        if(attached.session==id && attached.owner==this.owner && attached.lastComplete && !value.unresolved && !value.active_capture && value.current_line=="" && value.cursor_column==1 && value.columns==attached.context.columns) value.restore_prompt_available=true;
+        if(attached.session==id && attached.owner==this.owner && attached.lastComplete && !value.unresolved &&
+           !value.active_capture && value.columns==attached.context.columns) {
+            if(value.current_line=="" && value.cursor_column==1) value.restore_prompt_available=true;
+            // frame() has already compared two full frames across a host
+            // pump. Reuse that settled boundary only for the completed owner.
+            // begin still samples it twice and rejects any intervening input.
+            if(this.backend=="securecrt" && attached.awaiting && !attached.completedWithLog &&
+               value.current_line==attached.context.current_line && value.cursor_column==attached.context.cursor_column) {
+                attached.context={current_line:value.current_line,cursor_row:value.cursor_row,
+                    cursor_column:value.cursor_column,columns:value.columns};
+                attached.awaiting=false;
+            }
+        }
     }
     return value;
 };
@@ -362,6 +400,7 @@ McpWindowsAdapter.prototype.attach=function(p) {
     var e=this.session(p.session),input=this.input(e),mode=p.mode || "shared";
     if(mode!="shared" && mode!="exclusive" && mode!="observe") mcpFail("invalid ownership mode");
     if(mode!="observe") {
+        for(var cid in this.captures) if(mcpOwn(this.captures,cid) && this.captures[cid].session==p.session) mcpFail("busy: cannot attach during capture");
         var stable=0,until=mcpNow()+500;
         while(mcpNow()<until && stable<2) {
             this.yieldHost(10);this.session(p.session);var sampled=this.input(e);
@@ -387,6 +426,10 @@ McpWindowsAdapter.prototype.ownership=function(sid) {
 };
 McpWindowsAdapter.prototype.beforeSend=function() {
     if(this.hostRecord) this.hostRecord();
+    this.checkDeadline();
+};
+McpWindowsAdapter.prototype.checkDeadline=function() {
+    if(mcpNow()<this.lastClock) mcpFail("clock_changed: inspect original tab before sending");
     if(this.deadline && mcpNow()>=this.deadline) mcpFail("expired request immediately before native send; nothing sent");
 };
 McpWindowsAdapter.prototype.probeXshellWait=function(screen) {
@@ -450,7 +493,7 @@ McpWindowsAdapter.prototype.yieldHost=function(ms) {
     }
     this.metrics.last_host_yield={requested_ms:ms,elapsed_ms:mcpNow()-started,transport:path};
 };
-McpWindowsAdapter.prototype.pumpPrompt=function(screen,prompt) {
+McpWindowsAdapter.prototype.pumpPrompt=function(screen,prompt,brief) {
     // WaitForString's fourth argument selects milliseconds on supported SDKs.
     // This is a receive-only pump AFTER owned completion, never a probe send.
     // Legacy engines keep the bounded one-second fallback.
@@ -461,18 +504,18 @@ McpWindowsAdapter.prototype.pumpPrompt=function(screen,prompt) {
             this.millisecondWait=mcpNow()-start<250;
             this.observedApis["tab.Screen.WaitForString"]=true;this.metrics.native_reads++;return;
         }
-        screen.WaitForString(prompt,20,false,true);
+        screen.WaitForString(prompt,brief?1:20,false,true);
         this.millisecondWait=true;this.observedApis["tab.Screen.WaitForString"]=true;
         this.metrics.native_reads++;return;
     } catch(error) { this.millisecondWait=false; }
     screen.ReadString(prompt,1);this.observedApis["tab.Screen.ReadString"]=true;this.metrics.native_reads++;
 };
 
-McpWindowsAdapter.prototype.context=function(a) {
+McpWindowsAdapter.prototype.context=function(a,sample) {
     var expected=a.context,until=mcpNow()+1500,stable=0;
-    if(!a.awaiting) { if(this.sameInput(expected,this.input(a.entry))) return; }
+    if(!a.awaiting) { if(this.sameInput(expected,this.input(a.entry,sample))) return; }
     else while(mcpNow()<until) {
-        this.beforeSend();var current=this.input(a.entry);
+        this.checkDeadline();var current=this.input(a.entry,sample);
         if(current.columns!=expected.columns) break;
         if(current.current_line==expected.current_line && current.cursor_column==expected.cursor_column) {
             stable++;if(stable==2) { a.context=current;a.awaiting=false;return; }
@@ -495,8 +538,31 @@ McpWindowsAdapter.prototype.context=function(a) {
     }
     this.metrics.context_rejections++;mcpFail("context_changed: inspect original input boundary; nothing sent");
 };
-McpWindowsAdapter.prototype.begin=function(p) {
-    var a=this.attachment(p.attachment_id,true),sid=a.session,e=this.session(sid),s=this.screenObject(e);
+// Checked dispatch is a separate wire method: an old bridge must never ignore
+// an optional guard and proceed with a less constrained prepare_and_begin.
+McpWindowsAdapter.prototype.checkedBegin=function(p) {
+    if(this.backend!="securecrt" || !p.guard || !p.completion_marker || p.prefer_native_log) mcpFail("unsupported_capability");
+    var a=this.attachment(p.attachment_id,true),proof,probe=typeof p.guard.screen_token=="string";
+    if(probe) {
+        proof=this.tokens[p.guard.screen_token];
+        if(!proof || proof.owner!=this.owner || proof.session!=a.session) mcpFail("stale_screen");
+        delete this.tokens[p.guard.screen_token];
+    } else {
+        proof=a.entry.proof;
+        if(!proof || proof.id!=p.guard.verification_id || proof.owner!=this.owner || proof.aid!=p.attachment_id)
+            mcpFail("target_unverified: current attachment has no matching identity check");
+        a.entry.proof=null;
+    }
+    return this.begin(p,{probe:probe,digest:proof.digest,expires:proof.expires});
+};
+McpWindowsAdapter.prototype.requireSelected=function(entry) {
+    if(this.backend=="xshell" && (!entry || entry.invalid || !this.host.Session.Connected ||
+        mcpJson(this.metadata())!=mcpJson(entry.metadata))) mcpFail("target_changed: explicitly select and inspect the original Xshell tab");
+};
+McpWindowsAdapter.prototype.begin=function(p,check) {
+    var bound=this.attachments[p.attachment_id];
+    if(bound) this.requireSelected(bound.entry);
+    var a=this.attachment(p.attachment_id,true),sid=a.session,e=a.entry,s=this.screenObject(e);
     if(p.session && p.session!=sid) mcpFail("attachment_mismatch");this.ownership(sid);
     if(this.unresolved[sid]) mcpFail("unresolved: inspect and acknowledge idle first");
     if(mcpCount(this.captures)>=16) mcpFail("capture_limit");
@@ -508,26 +574,59 @@ McpWindowsAdapter.prototype.begin=function(p) {
     if(/[\u0000-\u001f\u007f]/.test(p.text)) mcpFail("control characters not accepted");
     if(typeof p.runtime_ms!="number" || p.runtime_ms<1000 || p.runtime_ms>3600000 || p.runtime_ms%1) mcpFail("invalid runtime_ms");
     if(p.expected_prompt!=null && this.input(e).current_line!=mcpTrim(p.expected_prompt)) mcpFail("prompt_mismatch");
-    this.context(a);
+    var sample={};this.context(a,sample);
     if(this.backend=="securecrt" && a.completedWithLog && p.prefer_native_log!==true) {
         // Raw logging does not drain the SDK's separate synchronous queue.
         // Before switching back, consume only this owner's completed transition
         // and validate the idle boundary again; no new command is sent here.
         this.pumpPrompt(s,a.marker+" ");this.pumpPrompt(s,a.context.current_line);
-        a.awaiting=true;this.context(a);a.completedWithLog=false;
+        a.awaiting=true;this.context(a,sample);a.completedWithLog=false;
         this.record("native_log_receive_transition",a.lastComplete,"verified before send");
     }
-    this.session(sid);this.beforeSend();
+    this.checkDeadline();
+    if(check) {
+        var frame=this.frame(sid);
+        if(check.expires<=mcpNow() || this.digestFrame(frame)!=check.digest) mcpFail("stale_screen: checked frame changed or expired");
+        if(frame.current_line!=a.context.current_line || frame.cursor_column!=a.context.cursor_column ||
+            !/[#$%]$/.test(frame.current_line) || /password|passphrase|--more--|verification code|otp:|\u5bc6\u7801/i.test(frame.current_line)) mcpFail("input_context_required");
+    }
     var c={id:p.capture_id,session:sid,owner:this.owner,entry:e,aid:p.attachment_id,until:mcpNow()+p.runtime_ms,heartbeat:mcpNow(),oldSync:s.Synchronous,oldIgnore:null,marker:p.completion_marker || null,pending:"",row:Number(s.CurrentRow),column:Number(s.CurrentColumn),partial:""};
-    c.anchorRow=c.row;c.anchorColumn=c.column;c.anchor=this.get(s,c.row,1,c.row,Math.max(1,c.column-1));
+    c.anchorRow=c.row;c.anchorColumn=c.column;
+    c.anchor=sample.row==c.row && sample.column==c.column && sample.anchor!=null?
+        sample.anchor:this.get(s,c.row,1,c.row,Math.max(1,c.column-1));
+    c.probe=!!(check && check.probe);
     this.captures[c.id]=c;
     this.record("begin",c.id);
     try {
         if(this.backend=="securecrt") { c.oldIgnore=s.IgnoreEscape;s.IgnoreEscape=false; }
         var logged=p.prefer_native_log===true && c.marker && this.startNativeLog(c);
-        s.Synchronous=logged?false:true;this.beforeSend();this.sent=true;s.Send(p.text+"\r");this.observedApis[this.backend=="xshell"?"xsh.Screen.Send":"tab.Screen.Send"]=true;
-    } catch(err) { this.end({capture_id:c.id,confirmed_complete:false});throw err; }
-    return {capture_id:c.id,sent:true};
+        s.Synchronous=logged?false:true;
+        // Persist the active capture under the owner fence *before* the final
+        // native sample. Slow disk writes must not extend the sample/send gap.
+        this.beforeSend();
+        this.requireSelected(e);
+        this.session(sid);
+        if(!this.sameInput(a.context,this.input(e))) mcpFail("context_changed: input moved before send");
+        if(check && (check.expires<=mcpNow() || this.digestFrame(this.frame(sid))!=check.digest)) mcpFail("stale_screen");
+        this.checkDeadline();
+        this.requireSelected(e);
+        e.proof=null;
+        for(var tk in this.tokens) if(mcpOwn(this.tokens,tk) && this.tokens[tk].session==sid) delete this.tokens[tk];
+        this.sent=true;s.Send(p.text+"\r");this.observedApis[this.backend=="xshell"?"xsh.Screen.Send":"tab.Screen.Send"]=true;
+    } catch(err) { this.end({capture_id:c.id,confirmed_complete:false},!this.sent);throw err; }
+    var result={capture_id:c.id,sent:true,checked:!!check};
+    // Only a negotiated, waiting POSIX caller can combine the first read
+    // with dispatch. Never release here: Rust still has to validate both
+    // markers and explicitly end this capture. Preserve positive send evidence
+    // even if the first native read fails.
+    // Xshell must already have passed a timed native wait probe on an
+    // earlier capture. Never add a cold probe or a one-second wait here.
+    if(p.initial_poll===true && (this.backend=="securecrt" || this.xshellShortWait===true) && c.marker && !c.logFile &&
+       this.deadline-mcpNow()>=1250 && c.until-mcpNow()>=1250) {
+        try { result.initial_poll=this.poll({capture_id:c.id,max_reads:128}); }
+        catch(pollError) { result.initial_poll_error=true; }
+    }
+    return result;
 };
 McpWindowsAdapter.prototype.startNativeLog=function(c) {
     if(!this.captureFiles) return false;
@@ -582,8 +681,8 @@ McpWindowsAdapter.prototype.pollNativeLog=function(c) {
 };
 McpWindowsAdapter.prototype.beginScreen=function(p) {
     var token=this.tokens[p.screen_token];delete this.tokens[p.screen_token];
-    var view=this.readScreen(p.session),digest=mcpSha256(view.text+"\x00"+view.cursor_row+":"+view.cursor_column);
-    if(!token || token.session!=p.session || token.digest!=digest || token.expires<mcpNow() || view.current_line!=mcpTrim(p.expected_prompt)) mcpFail("stale_screen: inspect again; nothing sent");
+    var view=this.readScreen(p.session),digest=this.digestFrame(view);
+    if(!token || token.owner!=this.owner || token.session!=p.session || token.digest!=digest || token.expires<mcpNow() || view.current_line!=mcpTrim(p.expected_prompt)) mcpFail("stale_screen: inspect again; nothing sent");
     var a=this.attach({session:p.session,mode:"shared",expected_prompt:p.expected_prompt});
     p.attachment_id=a.attachment_id;
     try { var result=this.begin(p);this.captures[p.capture_id].temporaryAttachment=true;return result; }
@@ -626,11 +725,8 @@ McpWindowsAdapter.prototype.poll=function(p) {
                 }
                 if(bytes>65536 || !match || c.markerLineDone || (p.wait_for && match==1) || mcpNow()-started>=75) break;
             }
-            c.pending=parts.join("");
+            c.pending=parts.join("");c.pendingBytes=bytes;
         }
-        var end=Math.min(c.pending.length,16384);if(end<c.pending.length && /[\ud800-\udbff]/.test(c.pending.charAt(end-1))) end--;
-        text=c.pending.substr(0,end);c.pending=c.pending.substr(end);
-        if(mcpSize(c.pending)>16777216) { c.pending="";overflow=true; }
     } else {
         this.probeXshellWait(s);
         if(!c.pending && c.marker && !c.markerPumpDone) {
@@ -687,12 +783,17 @@ McpWindowsAdapter.prototype.poll=function(p) {
                 this.yieldHost(20);this.session(c.session);s=this.screenObject(c.entry);
             }
         }
-        c.pending+=text;
-        if(mcpSize(c.pending)>16777216) { overflow=true;c.pending=""; }
-        var xsEnd=Math.min(c.pending.length,16384);if(xsEnd<c.pending.length && /[\ud800-\udbff]/.test(c.pending.charAt(xsEnd-1))) xsEnd--;
-        text=c.pending.substr(0,xsEnd);c.pending=c.pending.substr(xsEnd);
+        if(!c.pending) { c.pending=text;c.pendingBytes=mcpSize(text); }
     }
-    this.record("poll",c.id,{elapsed_ms:mcpNow()-started,characters:text.length,pending_characters:c.pending.length});
+    // Keep a cursor into a large native block. Re-encoding/slicing its whole
+    // remainder on every reply makes a single very long line quadratic.
+    var offset=c.pendingOffset || 0,end=Math.min(c.pending.length,offset+16384);
+    if(end<c.pending.length && /[\ud800-\udbff]/.test(c.pending.charAt(end-1))) end--;
+    text=c.pending.substring(offset,end);
+    c.pendingBytes=(c.pendingBytes || 0)-mcpSize(text);c.pendingOffset=end;
+    if(c.pendingBytes>16777216) overflow=true;
+    if(overflow || end>=c.pending.length) { c.pending="";c.pendingOffset=0;c.pendingBytes=0; }
+    this.record("poll",c.id,{elapsed_ms:mcpNow()-started,characters:text.length,pending_characters:c.pending.length-c.pendingOffset});
     if(c.marker) {
         var evidence=(c.evidenceTail || "")+text,lines=evidence.split("\n");
         for(var li=0;li<lines.length-1;li++) {
@@ -702,9 +803,9 @@ McpWindowsAdapter.prototype.poll=function(p) {
         c.evidenceTail=lines[lines.length-1].slice(-(c.marker.length+16));
     }
     if(text) c.delivered=true;
-    return {text:text,native_reads:this.metrics.native_reads-readsBefore,capture_transport:this.backend=="securecrt"?"native_read_string":"screen",overflow:overflow,expired:mcpNow()>=c.until,current_line:p.wait_for?this.input(c.entry).current_line:null,pending_bytes:mcpSize(c.pending),capture_may_be_incomplete:!!(overflow || c.incomplete)};
+    return {text:text,native_reads:this.metrics.native_reads-readsBefore,capture_transport:this.backend=="securecrt"?"native_read_string":"screen",overflow:overflow,expired:mcpNow()>=c.until,current_line:p.wait_for?this.input(c.entry).current_line:null,pending_bytes:c.pendingBytes,capture_may_be_incomplete:!!(overflow || c.incomplete)};
 };
-McpWindowsAdapter.prototype.end=function(p) {
+McpWindowsAdapter.prototype.end=function(p,abortedBeforeSend) {
     var c=this.captures[p.capture_id];if(!c) {
         for(var sid in this.unresolved) if(mcpOwn(this.unresolved,sid) && this.unresolved[sid].capture_id==p.capture_id && this.unresolved[sid].owner==this.owner) return {released:true,unresolved:true,restore_errors:[]};
         mcpFail("capture_mismatch");
@@ -712,39 +813,81 @@ McpWindowsAdapter.prototype.end=function(p) {
     if(typeof p.confirmed_complete!="boolean") mcpFail("invalid confirmed_complete");delete this.captures[p.capture_id];
     this.record("end",c.id,p.confirmed_complete?"confirmed":"uncertain");
     var errors=[],s=null;
+    if(c.pumpFailed) errors.push("native_prompt_pump_failed");
     try {
         if(c.logFile) {
             this.stopNativeLog(c);
             if(p.confirmed_complete) c.completionObserved=this.captureFiles.hasMarker(c.logFile,c.marker);
         }
         this.session(c.session);s=this.screenObject(c.entry);
-        if(this.backend=="securecrt" && !c.logFile && p.confirmed_complete && c.marker) {
+        // Even a previously asynchronous screen can leave a queued prompt.
+        // Always finish the owned transition before releasing the attachment.
+        if(this.backend=="securecrt" && !c.logFile && p.confirmed_complete && c.marker && !c.pumped && !c.pumpFailed) {
             // Finish the owned pre-display transition before releasing the
             // attachment; a newly opened attachment cannot safely pump it.
             var line=this.input(c.entry).current_line;
             if(!line || line.indexOf(c.marker+" ")==0) {
-                this.pumpPrompt(s,c.anchor || "__MCP_IDLE_PUMP_"+this.instance+"__");
+                this.pumpPrompt(s,c.anchor || "__MCP_IDLE_PUMP_"+this.instance+"__",true);
             }
         }
     } catch(e) { errors.push("native_state_restore_failed"); }
     try { if(!s) s=this.screenObject(c.entry);s.Synchronous=c.oldSync;if(this.backend=="securecrt") s.IgnoreEscape=c.oldIgnore; }
     catch(restore) { errors.push("native_screen_restore_failed"); }
     if(c.logFile && p.capture_log_reader!==true && !errors.length) try { this.captureFiles.remove(c.logFile); } catch(cleanup) { errors.push("native_log_cleanup_failed"); }
-    if(!p.confirmed_complete || errors.length) this.unresolved[c.session]={session:c.session,capture_id:c.id,owner:c.owner,deadline_expired:mcpNow()>=c.until};
+    if((!p.confirmed_complete && !abortedBeforeSend) || errors.length) this.unresolved[c.session]={session:c.session,capture_id:c.id,owner:c.owner,deadline_expired:mcpNow()>=c.until};
     var a=this.attachments[c.aid];if(a) {
         a.awaiting=!!(p.confirmed_complete && c.marker && !errors.length);a.marker=c.marker;
         a.lastComplete=p.confirmed_complete && c.completionObserved && !errors.length?c.id:null;
         a.completedWithLog=!!(c.logFile && a.lastComplete);
     }
+    var ready=false;
+    if(c.probe && a && a.lastComplete && c.owner==this.owner) {
+        try {
+            this.context(a);
+            var view=this.frame(c.session);
+            if(view.current_line==a.context.current_line && view.cursor_column==a.context.cursor_column) {
+                c.entry.proof={id:c.id,owner:c.owner,aid:c.aid,digest:this.digestFrame(view),expires:mcpNow()+30000};
+                ready=true;
+            }
+        } catch(notReady) { c.entry.proof=null; }
+    }
     if(c.temporaryAttachment) delete this.attachments[c.aid];
-    return {released:true,unresolved:!!this.unresolved[c.session],restore_errors:errors,capture_log_file:c.logFile || null,native_log_stopped:!!c.logStopped};
+    return {released:true,verification_ready:ready,unresolved:!!this.unresolved[c.session],restore_errors:errors,capture_log_file:c.logFile || null,native_log_stopped:!!c.logStopped};
+};
+// Overlap the receive-only prompt pump with the caller processing a delivered
+// short frame. This cannot release, restore or acknowledge anything. It only
+// applies to an entire owned BEGIN..END already observed on the native thread.
+// A lost response still leaves the active capture under the normal watchdog.
+McpWindowsAdapter.prototype.pumpDeliveredFrame=function(result) {
+    var poll=result && result.initial_poll,c=result && this.captures[result.capture_id];
+    if(!poll || !c || this.backend!="securecrt" || c.logFile || c.owner!=this.owner ||
+       !c.completionObserved || !c.markerLineDone || c.probe || c.pumped || c.pumpFailed ||
+       poll.capture_may_be_incomplete || poll.overflow || poll.expired || c.pending || mcpNow()>=c.until) return;
+    var nonce=/^MCP_END_([a-f0-9]{32})$/.exec(c.marker || "");
+    if(!nonce) return;
+    var lines=poll.text.split("\n"),start="MCP_BEGIN_"+nonce[1],begin=false;
+    for(var i=0;i<lines.length-1;i++) {
+        var line=lines[i].replace(/\r$/,"");
+        if(line==start) begin=true;
+        if(line.indexOf(c.marker+" ")==0 && !begin) return;
+    }
+    if(!begin || lines[lines.length-1]!="" || lines[lines.length-2].indexOf(c.marker+" ")!==0) return;
+    try {
+        this.session(c.session,true);
+        var current=this.input(c.entry).current_line;
+        if(!current || current.indexOf(c.marker+" ")==0) {
+            this.pumpPrompt(this.screenObject(c.entry),c.anchor || "__MCP_IDLE_PUMP_"+this.instance+"__",true);
+            c.pumped=true;
+        }
+    } catch(error) { c.pumpFailed=true; }
 };
 McpWindowsAdapter.prototype.ack=function(p) {
     for(var k in this.captures) if(mcpOwn(this.captures,k) && this.captures[k].session==p.session) mcpFail("busy");
     this.ownership(p.session);var token=this.tokens[p.screen_token];delete this.tokens[p.screen_token];
-    var view=this.readScreen(p.session),digest=mcpSha256(view.text+"\x00"+view.cursor_row+":"+view.cursor_column);
-    if(!token || token.session!=p.session || mcpNow()>token.expires || token.digest!=digest) mcpFail("stale_screen");
+    var view=this.readScreen(p.session),digest=this.digestFrame(view);
+    if(!token || token.owner!=this.owner || token.session!=p.session || mcpNow()>token.expires || token.digest!=digest) mcpFail("stale_screen");
     if(view.current_line!=mcpTrim(p.expected_prompt)) mcpFail("prompt_mismatch");
+    this.sessions[p.session].proof=null;
     delete this.unresolved[p.session];
     for(k in this.attachments) if(mcpOwn(this.attachments,k)) {
         var a=this.attachments[k];if(a.owner==this.owner && a.session==p.session) { a.context=this.input(a.entry);a.awaiting=false;a.marker=null; }
@@ -756,44 +899,60 @@ McpWindowsAdapter.prototype.restorePrompt=function(p) {
     // Completion evidence alone cannot prove nobody has typed since then; the
     // operator must inspect a fresh frame and explicitly confirm idle.
     if(p.confirmed_idle!==true) mcpFail("idle confirmation required; nothing sent");
+    var bound=this.attachments[p.attachment_id];
+    if(bound) this.requireSelected(bound.entry);
     var a=this.attachment(p.attachment_id,true),sid=a.session;
     this.ownership(sid);
     if(this.unresolved[sid] || !a.lastComplete) mcpFail("unresolved: owned completion required; nothing sent");
     for(var id in this.captures) if(mcpOwn(this.captures,id) && this.captures[id].session==sid) mcpFail("busy");
     if(mcpTrim(p.expected_prompt)!=a.context.current_line) mcpFail("prompt_mismatch");
     var token=this.tokens[p.screen_token];delete this.tokens[p.screen_token];
-    var view=this.readScreen(sid),digest=mcpSha256(view.text+"\x00"+view.cursor_row+":"+view.cursor_column);
-    if(!token || token.session!=sid || mcpNow()>token.expires || token.digest!=digest) mcpFail("stale_screen");
+    var view=this.readScreen(sid),digest=this.digestFrame(view);
+    if(!token || token.owner!=this.owner || token.session!=sid || mcpNow()>token.expires || token.digest!=digest) mcpFail("stale_screen");
     if(view.columns!=a.context.columns) mcpFail("context_changed: resize requires inspection; nothing sent");
     if(view.current_line==a.context.current_line && view.cursor_column==a.context.cursor_column) {
         a.context=this.input(a.entry);a.awaiting=false;
         return {prompt_restored:true,recovery_sent:false,remote_termination_confirmed:false};
     }
     if(view.current_line!="" || view.cursor_column!=1) mcpFail("context_changed: recovery requires an inspected blank input line; nothing sent");
-    var capture=a.lastComplete;a.lastComplete=null;
-    this.beforeSend();this.sent=true;
+    var capture=a.lastComplete;a.lastComplete=null;a.entry.proof=null;
     // Retain an interlock before the irreversible send. Any failure requires
     // fresh explicit acknowledgement; repeating recovery cannot send again.
     this.unresolved[sid]={session:sid,capture_id:capture,owner:this.owner,recovery_pending:true};
     this.record("restore_prompt",capture,"one Enter explicitly authorized");
+    this.beforeSend();this.requireSelected(a.entry);
+    if(this.digestFrame(this.frame(sid))!=digest) mcpFail("stale_screen");
+    this.checkDeadline();this.requireSelected(a.entry);this.sent=true;
     this.screenObject(a.entry).Send("\r");a.awaiting=true;
     this.context(a);delete this.unresolved[sid];
     return {prompt_restored:true,recovery_sent:true,remote_termination_confirmed:false};
 };
 McpWindowsAdapter.prototype.maintain=function() {
     var now=mcpNow(),k,c;
+    if(now<this.lastClock) {
+        this.tokens={};this.attachments={};
+        for(k in this.sessions) if(mcpOwn(this.sessions,k)) { this.sessions[k].proof=null;this.sessions[k].expires=now-1; }
+        for(k in this.captures) if(mcpOwn(this.captures,k)) this.captures[k].until=now;
+        for(k in this.sessions) if(mcpOwn(this.sessions,k)) this.sessions[k].lastObserved=0;
+    }
+    this.lastClock=now;
     // Observed disconnects permanently invalidate a generation. Reconnecting
     // the same saved profile must never revive an old attachment or token.
-    if(!this.lastConnectionCheck || now-this.lastConnectionCheck>=200) {
-        this.lastConnectionCheck=now;
-        for(k in this.sessions) if(mcpOwn(this.sessions,k) && !this.sessions[k].invalid) {
-            var entry=this.sessions[k];
-            try {
-                if(this.backend=="securecrt") {
-                    this.refreshTab(entry,false);
-                } else if(String(this.host.Session.SessionName)==entry.metadata.session_name && !this.host.Session.Connected) entry.invalid=true;
-            } catch(disconnected) { entry.invalid=true; }
-        }
+    // A fresh foreground validation already observed the connection. Keep
+    // the same 200ms idle budget per tab without a second full-host sweep.
+    var count=null;
+    for(k in this.sessions) if(mcpOwn(this.sessions,k) && !this.sessions[k].invalid) {
+        var entry=this.sessions[k];
+        if(entry.lastObserved && now>=entry.lastObserved && now-entry.lastObserved<200) continue;
+        try {
+            if(this.backend=="securecrt") {
+                if(count==null) count=Number(this.host.GetTabCount());
+                this.refreshTab(entry,false,count);
+            } else {
+                if(String(this.host.Session.SessionName)==entry.metadata.session_name && !this.host.Session.Connected) entry.invalid=true;
+                entry.lastObserved=now;
+            }
+        } catch(disconnected) { entry.invalid=true; }
     }
     for(k in this.captures) if(mcpOwn(this.captures,k)) { c=this.captures[k];if(now>=c.until || now-c.heartbeat>10000) { this.record("watchdog",k);this.end({capture_id:k,confirmed_complete:false}); } }
     for(k in this.tokens) if(mcpOwn(this.tokens,k) && now>this.tokens[k].expires) delete this.tokens[k];
@@ -824,7 +983,15 @@ McpWindowsAdapter.prototype.dispatch=function(method,p) {
     if(method=="read_screen") return this.readScreen(p.session);
     if(method=="attach") return this.attach(p);
     if(method=="detach") { this.attachment(p.attachment_id,false);delete this.attachments[p.attachment_id];return {detached:true,sent:false,remote_termination_confirmed:false}; }
-    if(method=="heartbeat") { a=this.attachment(p.attachment_id,false);return {attachment_id:p.attachment_id,session:a.session,attachment_expires_ms:a.expires,session_lease_expires_ms:this.sessions[a.session].expires,unresolved:this.unresolved[a.session] || null}; }
+    if(method=="heartbeat") {
+        a=this.attachment(p.attachment_id,false);
+        var unchanged=this.sameInput(this.input(a.entry),a.context);
+        if(!unchanged && a.entry.proof && a.entry.proof.aid==p.attachment_id) a.entry.proof=null;
+        return {attachment_id:p.attachment_id,session:a.session,context_unchanged:unchanged,
+            attachment_expires_ms:a.expires,session_lease_expires_ms:this.sessions[a.session].expires,
+            unresolved:this.unresolved[a.session] || null};
+    }
+    if(method=="checked_begin") return this.checkedBegin(p);
     if(method=="prepare_and_begin") return this.begin(p);
     if(method=="begin") return this.beginScreen(p);
     if(method=="poll" || method=="poll_bulk") return this.poll(p);
@@ -835,7 +1002,9 @@ McpWindowsAdapter.prototype.dispatch=function(method,p) {
     if(method=="interrupt") {
         c=this.captures[p.capture_id] || this.unresolved[p.session];
         if(!c || c.session!=p.session || (c.id || c.capture_id)!=p.capture_id || c.owner!=this.owner) mcpFail("capture_mismatch");
-        e=this.session(p.session);this.ownership(p.session);this.beforeSend();this.sent=true;this.screenObject(e).Send("\x03");
+        this.requireSelected(this.sessions[p.session]);
+        e=this.session(p.session);this.ownership(p.session);this.beforeSend();this.requireSelected(e);
+        this.sent=true;this.screenObject(e).Send("\x03");
         if(this.captures[p.capture_id]) this.end({capture_id:p.capture_id,confirmed_complete:false});
         return {interrupt_sent:true,remote_termination_confirmed:false};
     }
@@ -848,13 +1017,13 @@ McpWindowsAdapter.prototype.request=function(request,token) {
         var mismatch=request.token.length^token.length;for(var i=0;i<Math.max(request.token.length,token.length);i++) mismatch|=(request.token.charCodeAt(i)||0)^(token.charCodeAt(i)||0);
         if(mismatch) mcpFail("authentication failed");
         mcpString(request.id,"id",128);mcpString(request.client_id,"client_id",128);
-        if(typeof request.deadline_ms!="number" || !isFinite(request.deadline_ms) || request.deadline_ms<=mcpNow()) mcpFail("expired_request");
+        if(typeof request.deadline_ms!="number" || !isFinite(request.deadline_ms) || request.deadline_ms<=mcpNow() || request.deadline_ms-mcpNow()>60000) mcpFail("expired_request");
         mcpString(request.method,"method",64);
         if(request.params!=null && (typeof request.params!="object" || request.params instanceof Array)) mcpFail("invalid params");
         this.owner=request.client_id;this.deadline=request.deadline_ms;this.metrics.requests++;
         result.result=this.dispatch(request.method,request.params || {});result.ok=true;
     } catch(e) { result.error=mcpError(e).substr(0,1024);result.error_code=result.error.split(":")[0]; }
-    finally { this.deadline=0;result.sent=this.sent?(result.ok?true:null):false; }
+    finally { this.lastClock=Math.max(this.lastClock,mcpNow());this.deadline=0;result.sent=this.sent?(result.ok?true:null):false; }
     return result;
 };
 
@@ -862,11 +1031,24 @@ function mcpReadUtf8(path) {
     var stream=new ActiveXObject("ADODB.Stream");stream.Type=2;stream.Charset="utf-8";stream.Open();
     try { stream.LoadFromFile(path);return stream.ReadText(); } finally { stream.Close(); }
 }
-function mcpWriteJson(fso,path,value) {
-    var tmp=path+".tmp",handle=fso.CreateTextFile(tmp,true,false);
+function mcpPlainFile(fso,path) {
+    if(fso.FileExists(path) && (Number(fso.GetFile(path).Attributes)&1024)) mcpFail("unsafe_path: linked IPC file");
+}
+// The owner record is produced by mcpJson, which escapes every non-ASCII
+// character. Keep this bounded read separate from UTF-8 request decoding.
+function mcpReadOwner(fso,path) {
+    var file=fso.OpenTextFile(path,1,false,0),data;
+    try { data=file.Read(8193); } finally { file.Close(); }
+    if(data.length>8192 || /[^\x00-\x7f]/.test(data)) mcpFail("invalid native ownership record");
+    return mcpParse(data);
+}
+function mcpWriteJson(fso,path,value,exclusive) {
+    // Never truncate an existing or linked staging path. Successful move
+    // publishes only our own exclusive file in the same private directory.
+    var tmp=path+"."+mcpNow()+"-"+Math.floor(Math.random()*1000000)+".tmp",handle=fso.CreateTextFile(tmp,false,false);
     try { handle.Write(mcpJson(value)); } finally { handle.Close(); }
     // The previous heartbeat can remain visible while a concurrent reader holds it.
-    try { if(fso.FileExists(path)) fso.DeleteFile(path,true);fso.MoveFile(tmp,path);return true; }
+    try { if(!exclusive && fso.FileExists(path)) fso.DeleteFile(path,true);fso.MoveFile(tmp,path);return true; }
     catch(e) { if(fso.FileExists(tmp)) fso.DeleteFile(tmp,true);return false; }
 }
 // Result consumers remove response files concurrently with native enumeration.
@@ -882,9 +1064,27 @@ function mcpRequestPaths(fso,dir) {
     }
     paths.sort();return paths;
 }
+function mcpClaimRequest(fso,path) {
+    // A timed-out read-only client may remove its own pending probe. Only
+    // dispatch after claiming the entire frame. A lost race is never a send.
+    try {
+        if(!fso.FileExists(path)) return null;
+        var file=fso.GetFile(path);
+        if(Number(file.Attributes)&1024) return null;
+        if(file.Size>262144) { fso.DeleteFile(path,true);return null; }
+        var request;
+        try { request=mcpParse(mcpReadUtf8(path)); }
+        catch(malformed) { if(fso.FileExists(path)) fso.DeleteFile(path,true);return null; }
+        fso.DeleteFile(path,true);
+        return request;
+    } catch(disappeared) {
+        if(!fso.FileExists(path)) return null;
+        throw disappeared;
+    }
+}
 function mcpNotify(fso,dir,message,style) {
     var shell=new ActiveXObject("WScript.Shell");
-    var script=fso.BuildPath(dir,"notice-"+mcpNow()+"-"+Math.floor(Math.random()*100000)+".vbs"),file=fso.CreateTextFile(script,true,true);
+    var script=fso.BuildPath(dir,"notice-"+mcpNow()+"-"+Math.floor(Math.random()*100000)+".vbs"),file=fso.CreateTextFile(script,false,true);
     // A separate, short-lived OS process shows the notice while the bridge keeps polling.
     try { file.Write('Set s=CreateObject("WScript.Shell")\r\ns.Popup "'+message.replace(/"/g,'""').replace(/\n/g,'" & vbCrLf & "')+'", 5, "SecureCRT MCP", '+(4096+(style || 64))+'\r\nSet f=CreateObject("Scripting.FileSystemObject")\r\nOn Error Resume Next\r\nf.DeleteFile WScript.ScriptFullName, True\r\n'); }
     finally { file.Close(); }
@@ -901,8 +1101,11 @@ function mcpClaimHost(fso,root,backend,manifest) {
         try {fso.CreateFolder(hosts);} catch(starting) {if(!fso.FolderExists(hosts)) throw starting;}
     }
     var path=fso.BuildPath(hosts,String(manifest.runtime.host_pid)),owner=fso.BuildPath(path,"owner.json"),leasePath=fso.BuildPath(path,"fence.lock"),lease,previous=null;
+    if(Number(fso.GetFolder(hosts).Attributes)&1024) mcpFail("invalid native hosts directory");
+    var previousStopped=false,hostBirth=manifest.runtime.host_birth || null;
     if(fso.FolderExists(path)) {
         if(Number(fso.GetFolder(path).Attributes)&1024) mcpFail("invalid native host lock directory");
+        mcpPlainFile(fso,owner);mcpPlainFile(fso,leasePath);mcpPlainFile(fso,fso.BuildPath(path,"legacy-stop.json"));
         if(Number(fso.GetFolder(path).SubFolders.Count)>0 || Number(fso.GetFolder(path).Files.Count)>4) mcpFail("unexpected files in native host lock directory");
         try { previous=mcpParse(mcpReadUtf8(owner)); }
         catch(e) { mcpNotify(fso,hosts,"SecureCRT MCP: original host ownership cannot be verified. Inspect the original terminal before recovery.",48);return false; }
@@ -917,21 +1120,23 @@ function mcpClaimHost(fso,root,backend,manifest) {
         if(previous && (previous.capture_count>0 || previous.unresolved_count>0)) {
             mcpNotify(fso,hosts,"SecureCRT MCP: inspect the original capture and acknowledge idle before reload.",48);return false;
         }
-        // Older bridges held a COM stream throughout the script. Native Cancel
-        // can retain that handle. Migration requires an explicit stopped-script
-        // receipt for that exact generation; expiry never overrides this lock.
-        var legacy=fso.BuildPath(path,"lease.lock");
-        if(previous && previous.fenced!==true && fso.FileExists(legacy)) {
-            var oldLease=null;
-            try { oldLease=fso.OpenTextFile(legacy,2,false);oldLease.Close(); }
-            catch(heldLegacy) {
-                var receipt=null;try { receipt=mcpParse(mcpReadUtf8(fso.BuildPath(path,"legacy-stop.json"))); } catch(e) {}
-                if(!receipt || receipt.confirmed_script_stopped!==true || receipt.confirmed_idle!==true || receipt.bridge_instance!=previous.bridge_instance || receipt.adapter_sha256!=manifest.adapter_sha256 || receipt.host_pid!=manifest.runtime.host_pid || mcpNow()>receipt.expires_ms) {
-                    mcpNotify(fso,hosts,"SecureCRT MCP: the old script retains its lock. Confirm it stopped before repair; do not restart SSH sessions automatically.",48);return false;
-                }
+        // A missing heartbeat never proves an active generation has stopped.
+        // Either this is a different process birth, or the operator has verified
+        // that this exact generation stopped idle. Never break an OS lock.
+        var newProcess=previous.host_birth && hostBirth && previous.host_birth!=hostBirth;
+        if(previous.active!==false && !newProcess) {
+            var receipt=null;try { receipt=mcpParse(mcpReadUtf8(fso.BuildPath(path,"legacy-stop.json"))); } catch(e) {}
+            if(!receipt || receipt.confirmed_script_stopped!==true || receipt.confirmed_idle!==true ||
+               receipt.bridge_instance!=previous.bridge_instance || receipt.adapter_sha256!=manifest.adapter_sha256 ||
+               receipt.host_pid!=manifest.runtime.host_pid || receipt.previous_last_poll_ms!==previous.last_poll_ms ||
+               typeof receipt.expires_ms!="number" || receipt.expires_ms<=mcpNow() || receipt.expires_ms-mcpNow()>60000) {
+                mcpNotify(fso,hosts,"SecureCRT MCP: stale ownership. Inspect the original script and tasks. Use repair-native-host only after confirming it stopped idle.",48);return false;
             }
+            previousStopped=true;
         }
-        try { lease=fso.OpenTextFile(leasePath,2,true); } catch(held) {}
+        // Open for append and write nothing. This still takes the exclusive
+        // WSH writer lock and cannot truncate the target of a hard link.
+        try { lease=fso.OpenTextFile(leasePath,8,true); } catch(held) {}
         if(!lease) {
             mcpNotify(fso,hosts,"SecureCRT MCP \u5df2\u6709\u811a\u672c\u542f\u52a8\uff0c\u4f46\u6682\u672a\u54cd\u5e94\u3002\n\u8bf7\u5148\u505c\u6b62\u65e7\u811a\u672c\uff0c\u518d\u91cd\u65b0\u8fd0\u884c\u3002",48);
             return false;
@@ -939,28 +1144,32 @@ function mcpClaimHost(fso,root,backend,manifest) {
     } else {
         try { fso.CreateFolder(path); }
         catch(error) { mcpNotify(fso,hosts,"SecureCRT MCP \u6b63\u5728\u542f\u52a8\uff0c\u65e0\u9700\u91cd\u590d\u8fd0\u884c\u3002",64);return false; }
-        lease=fso.OpenTextFile(leasePath,2,true);
+        lease=fso.OpenTextFile(leasePath,8,true);
     }
     var claimed=false;
     try {
         // Recheck after acquiring the short critical section: another startup
         // may have published its generation after our initial observation.
         var current=null;try { current=mcpParse(mcpReadUtf8(owner)); } catch(e) {}
-        if(!current || (current.active===false || mcpNow()-current.last_poll_ms>=5000) && !(current.capture_count>0 || current.unresolved_count>0)) {
-            if(!mcpWriteJson(fso,owner,{bridge_instance:manifest.bridge_instance,last_poll_ms:mcpNow(),fenced:true,active:true,capture_count:0,unresolved_count:0})) mcpFail("ownership_conflict: native host claim was not persisted");
+        var unchanged=previous && current && mcpJson(previous)==mcpJson(current);
+        var fresh=!previous && !current && !fso.FileExists(owner);
+        var canReplace=unchanged && (previous.active===false || newProcess || (previousStopped && receipt.expires_ms>mcpNow()));
+        if(fresh || canReplace) {
+            if(!mcpWriteJson(fso,owner,{bridge_instance:manifest.bridge_instance,host_birth:hostBirth,last_poll_ms:mcpNow(),fenced:true,active:true,capture_count:0,unresolved_count:0})) mcpFail("ownership_conflict: native host claim was not persisted");
             claimed=true;
         }
     }
     finally { lease.Close(); }
     if(!claimed) { mcpNotify(fso,hosts,"SecureCRT MCP already has an active native generation.",64);return false; }
-    return {owner:owner,leasePath:leasePath};
+    return {owner:owner,leasePath:leasePath,hostBirth:hostBirth};
 }
 function mcpHostRecord(fso,lock,adapter,active) {
-    var lease=fso.OpenTextFile(lock.leasePath,2,false);
+    mcpPlainFile(fso,lock.leasePath);mcpPlainFile(fso,lock.owner);
+    var lease=fso.OpenTextFile(lock.leasePath,8,false);
     try {
-        var owner=mcpParse(mcpReadUtf8(lock.owner));
+        var owner=mcpReadOwner(fso,lock.owner);
         if(owner.bridge_instance!=adapter.instance) mcpFail("ownership_conflict: native host generation changed; nothing sent");
-        if(!mcpWriteJson(fso,lock.owner,{bridge_instance:adapter.instance,last_poll_ms:mcpNow(),fenced:true,active:active!==false,capture_count:mcpCount(adapter.captures),unresolved_count:mcpCount(adapter.unresolved)})) mcpFail("ownership_conflict: native host state was not persisted; nothing sent");
+        if(!mcpWriteJson(fso,lock.owner,{bridge_instance:adapter.instance,host_birth:lock.hostBirth || null,last_poll_ms:mcpNow(),fenced:true,active:active!==false,capture_count:mcpCount(adapter.captures),unresolved_count:mcpCount(adapter.unresolved)})) mcpFail("ownership_conflict: native host state was not persisted; nothing sent");
     } finally { lease.Close(); }
 }
 function mcpServeWindows(host,backend,manifest,source) {
@@ -979,7 +1188,13 @@ function mcpServeWindows(host,backend,manifest,source) {
     if(!lock) mcpFail("Cannot verify the terminal process identity. Close this startup and check Windows process access.");
     var dir=fso.BuildPath(fso.BuildPath(root,"instances"),manifest.bridge_instance);mkdir(dir);
     var ready=fso.BuildPath(dir,"ready.json"),adapter=new McpWindowsAdapter(host,backend,manifest.bridge_instance,manifest.runtime,manifest.adapter_sha256);
-    if(lock) adapter.hostRecord=function() { mcpHostRecord(fso,lock,adapter,true); };
+    var persistedCaptures=-1,persistedUnresolved=-1;
+    if(lock) adapter.hostRecord=function(onlyChanges) {
+        var active=mcpCount(adapter.captures),unresolved=mcpCount(adapter.unresolved);
+        if(onlyChanges && active==persistedCaptures && unresolved==persistedUnresolved) return;
+        mcpHostRecord(fso,lock,adapter,true);
+        persistedCaptures=active;persistedUnresolved=unresolved;
+    };
     adapter.captureFiles={
         create:function(id) {
             if(!/^[a-f0-9-]{36}$/i.test(id)) mcpFail("invalid native log capture identity");
@@ -1018,7 +1233,14 @@ function mcpServeWindows(host,backend,manifest,source) {
         }
         if(folder) walk(folder,0);return names;
     };
-    var heartbeat=0,lastResponse=0;
+    var heartbeat=0,lastResponse=0,burstChecks=0,burstDeadline=0,lastOwnerCheck=0,lastLoop=0;
+    function verifyOwner() {
+        if(!lock) return;
+        mcpPlainFile(fso,lock.owner);
+        if(mcpReadOwner(fso,lock.owner).bridge_instance!=adapter.instance)
+            mcpFail("ownership_conflict: stopped native host generation");
+        lastOwnerCheck=mcpNow();
+    }
     try {
         var initial;
         try { initial=adapter.list(); }
@@ -1029,9 +1251,17 @@ function mcpServeWindows(host,backend,manifest,source) {
         mcpWriteJson(fso,fso.BuildPath(dir,"status.json"),{state:"running",backend:backend,version:MCP_WINDOWS_VERSION,script_engine:"JScript",connected_sessions:initial.sessions.length,started_ms:mcpNow()});
         mcpNotifyStarted(fso,dir,backend,initial.sessions.length);
         while(true) {
-            if(lock && mcpParse(mcpReadUtf8(lock.owner)).bridge_instance!=adapter.instance) mcpFail("ownership_conflict: stopped native host generation");
+            // On an idle host, avoid creating an ADODB stream on every
+            // directory scan. Still check each request, active capture and
+            // heartbeat, and keep the separate mandatory pre-send fence.
+            var tick=mcpNow();
+            if(lastLoop && tick>lastLoop) adapter.metrics.max_loop_gap_ms=Math.max(adapter.metrics.max_loop_gap_ms || 0,tick-lastLoop);
+            lastLoop=tick;
+            if(!lastOwnerCheck || tick<lastOwnerCheck || tick-lastOwnerCheck>=200 || mcpCount(adapter.captures)) verifyOwner();
             adapter.maintain();
-            if(mcpNow()-heartbeat>=1000) {
+            // Persist watchdog transitions, even if no RPC is received.
+            if(lock && heartbeat) adapter.hostRecord(true);
+            if(mcpNow()<heartbeat || mcpNow()-heartbeat>=1000) {
                 mcpWriteJson(fso,ready,{bridge_instance:adapter.instance,host_pid:manifest.runtime.host_pid || null,backend:backend,adapter_sha256:manifest.adapter_sha256,bridge_version:MCP_WINDOWS_VERSION,protocol_version:2,script_engine:"JScript",last_poll_ms:mcpNow()});
                 mcpWriteJson(fso,fso.BuildPath(dir,"diagnostic.json"),{recent_events:adapter.events,metrics:adapter.metrics});
                 if(lock) adapter.hostRecord();
@@ -1042,24 +1272,39 @@ function mcpServeWindows(host,backend,manifest,source) {
             for(var i=0;i<paths.length;i++) {
                 var path=paths[i],base=fso.GetBaseName(path).replace(/\.request$/,"");
                 adapter.stage="read IPC request";
-                if(!fso.FileExists(path)) continue;
-                if(fso.GetFile(path).Size>262144) { fso.DeleteFile(path,true);continue; }
-                var request;
-                try { request=mcpParse(mcpReadUtf8(path)); }
-                catch(error) { fso.DeleteFile(path,true);continue; }
-                adapter.stage="claim IPC request";
-                if(!fso.FileExists(path)) continue;
-                fso.DeleteFile(path,true);
+                var request=mcpClaimRequest(fso,path);
                 if(!request || request.id!=base) continue;
+                verifyOwner();
                 adapter.stage="dispatch "+request.method;
                 var response=adapter.request(request,manifest.token);
-                if(lock) adapter.hostRecord();
+                // Read-only traffic needs no second lease rewrite. The
+                // heartbeat and the pre-send generation fence remain mandatory.
+                if(lock) adapter.hostRecord(true);
+                if((request.method=="list_sessions" || request.method=="ping") &&
+                   typeof request.deadline_ms=="number" && mcpNow()>=request.deadline_ms) {
+                    adapter.metrics.expired_probes++;
+                    continue;
+                }
                 adapter.stage="publish IPC response";
-                mcpWriteJson(fso,fso.BuildPath(dir,base+".response.json"),response);
+                var delivered=mcpWriteJson(fso,fso.BuildPath(dir,base+".response.json"),response,true);
                 lastResponse=mcpNow();
+                if(delivered && response.ok && request.method=="prepare_and_begin" && request.params.initial_poll===true)
+                    adapter.pumpDeliveredFrame(response.result);
                 if(adapter.stopRequested) break;
             }
             if(adapter.stopRequested) break;
+            // Only after a successful frame/command response, briefly check
+            // for its immediate follow-up before paying another native tick.
+            // Limit both elapsed time and scans, including under continuous
+            // traffic. No spin or persistent polling on an idle desktop.
+            if(paths.length && request && response && response.ok &&
+               (!burstDeadline || (response.result && response.result.initial_poll)) &&
+               (request.method=="read_screen" || request.method=="poll_bulk" ||
+                request.method=="prepare_and_begin" || request.method=="checked_begin")) {
+                burstDeadline=mcpNow()+15;burstChecks=6;
+            }
+            if(burstChecks>0 && mcpNow()<burstDeadline) { burstChecks--;continue; }
+            burstChecks=0;burstDeadline=0;
             adapter.yieldHost(mcpIpcYieldMs(lastResponse,mcpNow()));
         }
     } catch(error) {

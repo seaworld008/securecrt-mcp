@@ -4,7 +4,7 @@
 
 | 平台 | 入口 | 诊断依据 |
 | --- | --- | --- |
-| Windows SecureCRT / Xshell | 自包含 `.js` | 真正加载的 JScript、终端版本、必需原生 API、运行源码 SHA-256 |
+| Windows SecureCRT / Xshell | 托管或按需导出的自包含 `.js` | 真正加载的 JScript、终端版本、必需原生 API、运行源码 SHA-256 |
 | macOS SecureCRT | 单个 `mcp-securecrt.py` | SecureCRT 内实际 Python、终端版本、原生 API、运行源码 SHA-256 |
 | 系统 OpenSSH | Rust + OS ssh | 本地 CLI 探测；实际认证/exec/PTY另行验收 |
 

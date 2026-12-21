@@ -107,7 +107,17 @@ pub(crate) async fn powershell(
     Ok(output.stdout)
 }
 
-async fn discover(backend: &str, path: Option<&Path>) -> Result<Vec<Application>> {
+pub(crate) async fn diagnostic_processes() -> Result<Vec<Value>> {
+    let output = powershell(&format!("$McpDiagnosticOnly=$true\n{DISCOVERY}"), &[], 5).await?;
+    Ok(serde_json::from_slice(&output)?)
+}
+
+async fn discover(
+    backend: &str,
+    path: Option<&Path>,
+    interactive: bool,
+    fresh: bool,
+) -> Result<Vec<Application>> {
     if let Some(path) = path {
         ensure!(path.is_absolute(), "--executable must be absolute");
         reject_symlink(path)?;
@@ -117,6 +127,11 @@ async fn discover(backend: &str, path: Option<&Path>) -> Result<Vec<Application>
         DISCOVERY,
         &[
             ("MCP_FIND_BACKEND", backend.as_ref()),
+            (
+                "MCP_FIND_TITLES",
+                if interactive { "1" } else { "0" }.as_ref(),
+            ),
+            ("MCP_FIND_FRESH", if fresh { "1" } else { "0" }.as_ref()),
             (
                 "MCP_FIND_PATH",
                 path.map(Path::as_os_str).unwrap_or_default(),
@@ -144,10 +159,13 @@ fn entry(backend: &str) -> Result<PathBuf> {
     })
 }
 
-pub(crate) fn verify_entry(backend: &str) -> Result<(PathBuf, String)> {
+pub(crate) fn verify_entry_file(backend: &str, program: Option<&str>) -> Result<(PathBuf, String)> {
     let path = entry(backend)?;
+    reject_symlink(path.parent().context("missing script directory")?)?;
     reject_symlink(&path)?;
     let root = config::app_dir()?;
+    reject_symlink(&root)?;
+    reject_symlink(&root.join("entries.json"))?;
     let metadata: Value = serde_json::from_slice(
         &fs::read(root.join("entries.json"))
             .context("entry receipt missing. Run install or init")?,
@@ -156,25 +174,35 @@ pub(crate) fn verify_entry(backend: &str) -> Result<(PathBuf, String)> {
         metadata["version"] == VERSION,
         "different installed version. Use the matching package"
     );
-    let bytes = fs::read(&path).context("missing installed entry. Run setup to repair")?;
-    let hash = digest::sha256_hex(bytes);
+    let hash =
+        digest::file_sha256(&path).context("missing installed entry. Run setup to repair")?;
     ensure!(
         metadata[backend] == hash,
         "installed entry changed. Run setup to repair"
     );
-    if let Some(receipt) = installation::installed(&root)? {
+    if let Some(wanted) = program {
         ensure!(
-            receipt.sha256 == metadata["binary_sha256"] && receipt.version == VERSION,
+            metadata["binary_sha256"] == wanted,
             "installation and entry differ"
-        );
-        let installed = receipt.path(&root)?;
-        reject_symlink(&installed)?;
-        ensure!(
-            digest::sha256_hex(fs::read(installed)?) == receipt.sha256,
-            "installed binary changed. Run setup to repair"
         );
     }
     Ok((path, hash))
+}
+
+pub(crate) fn verify_entry(backend: &str) -> Result<(PathBuf, String)> {
+    let root = config::app_dir()?;
+    let installed = installation::installed(&root)?;
+    let result = verify_entry_file(backend, installed.as_ref().map(|i| i.sha256.as_str()))?;
+    if let Some(receipt) = installed {
+        ensure!(receipt.version == VERSION, "installation and entry differ");
+        let installed = receipt.path(&root)?;
+        reject_symlink(&installed)?;
+        ensure!(
+            digest::file_sha256(&installed)? == receipt.sha256,
+            "installed binary changed. Run setup to repair"
+        );
+    }
+    Ok(result)
 }
 
 fn bridge(backend: &str) -> Result<BridgeClient> {
@@ -224,7 +252,7 @@ pub async fn status(summary: bool) -> Result<()> {
     let root = config::app_dir()?;
     let mut report =
         json!({"package":VERSION,"installed":installation::installed(&root)?.map(|i|i.version)});
-    match discover("", None).await {
+    match discover("", None, false, false).await {
         Ok(list) => report["applications"] = json!(list),
         Err(e) => report["discovery_error"] = json!(e.to_string()),
     }
@@ -530,7 +558,13 @@ pub async fn start(mut args: Start) -> Result<()> {
         return report_running(backend, &current, false);
     }
     let (path, hash) = verify_entry(backend)?;
-    let apps = discover(backend, args.executable.as_deref()).await?;
+    let apps = discover(
+        backend,
+        args.executable.as_deref(),
+        args.interactive,
+        args.fresh_profile.is_some(),
+    )
+    .await?;
     if args.fresh_profile.is_none() {
         for app in &apps {
             if app.source == "elevated_process"

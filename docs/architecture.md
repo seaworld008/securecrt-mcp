@@ -10,7 +10,7 @@ MCP clients own approval. Rust owns local session/operation state, command bound
 
 Native MCP: client -> one long-lived `serve` process -> retained Engine -> selected connector backend.
 
-SecureCRT path: Engine -> four persistent bounded bridge lanes -> adapter -> existing authenticated Tab.
+Windows uses an authenticated file queue per native process for SecureCRT and Xshell. Mac SecureCRT uses four bounded persistent TCP lanes. The adapter uses the selected existing tab.
 
 OpenSSH path: Engine -> persistent `ssh -T` or `ssh -tt` process -> remote host. The OpenSSH backend is explicit opt-in and does not silently replace SecureCRT.
 
@@ -32,7 +32,7 @@ flowchart LR
 
 ## State and scheduling
 
-Session handles bind retained native Tab objects, not tab positions. Attachments retain an owner, cooperative mode, configured metadata and sampled input context. Native `prepare_and_begin` combines validation and dispatch, without an external read/token round-trip. Old single-use screen-token APIs remain available.
+SecureCRT handles retain native Tab objects. Xshell relies on names and rechecks the selected endpoint. Attachments retain the owner, cooperative mode, configured metadata and sampled input context. `prepare_and_begin` combines validation with dispatch on the native thread. `checked_begin` additionally requires explicit evidence from the original frame or an eligible one-use post-probe frame. Only matching SecureCRT adapters advertise that capability. See [the operator contract](operations.en.md).
 
 Registry busy/interlock keys are session-scoped. Different tabs can make progress independently. Native calls are still serialized; at most16 captures are admitted, not16 native threads. Quiet reads can add queueing and timeouts; three-tab acceptance is explicitly tested with the fake adapter, not claimed as zero-contention desktop performance.
 
@@ -40,7 +40,7 @@ High-level exec reuses attachments; batch keeps every command separate and visib
 
 ## Data plane
 
-One in-flight request per persistent lane; request IDs and token checks per frame. Poll traffic uses three lanes; control traffic uses a separate lane. A failed exchange is dropped and never resent. New requests can use a new socket. Partial/oversized/mismatched responses are not interpreted as unsent evidence.
+Each persistent lane admits one in-flight request. Every frame carries request identity and authentication. On TCP, poll traffic uses three lanes and control traffic uses a separate lane. Windows retains the per-instance file lane only while owned or queued. A failed exchange is dropped and never resent. New requests can use a new socket. Partial/oversized/mismatched responses are not interpreted as unsent evidence.
 
 Native poll_bulk batches buffered delimiters up to a read/time budget and returns at most64KiB of UTF-8. Pending native bytes drain without another quiet wait. Large native strings have a bounded retained remainder, with explicit overflow beyond that bound. The incremental Rust parser no longer holds a whole arbitrary line while waiting for a completion marker.
 

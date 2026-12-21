@@ -213,6 +213,17 @@ async fn openssh_report_using(program: &str) -> Result<Value> {
     )
 }
 
+pub fn source_matches(runtime: &Value) -> Option<bool> {
+    static JS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static PY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let digest = if runtime["script_engine"] == "JScript" {
+        JS.get_or_init(|| crate::digest::sha256_hex(crate::WINDOWS_BRIDGE_SCRIPT))
+    } else {
+        PY.get_or_init(|| crate::digest::sha256_hex(crate::BRIDGE_SCRIPT))
+    };
+    runtime["adapter_sha256"].as_str().map(|s| s == digest)
+}
+
 pub fn validate_runtime(backend: &str, runtime: &Value) -> Result<()> {
     let native = runtime["script_engine"] == "JScript";
     ensure!(

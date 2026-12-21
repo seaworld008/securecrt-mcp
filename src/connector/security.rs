@@ -31,10 +31,26 @@ impl DispatchGuard {
         Ok(())
     }
 
+    pub async fn transfer_preflight(&self, session: &str, id: &str, accepted: bool) -> Result<()> {
+        self.audit
+            .record(
+                "transfer_preflight",
+                id,
+                session,
+                if accepted {
+                    "bounded text transfer"
+                } else {
+                    "transfer rejected"
+                },
+                None,
+            )
+            .await
+    }
+
     pub async fn raw(&self, session: &str, text: &str) -> Result<()> {
         ensure!(
             self.policy.raw_send_allowed(),
-            "interactive raw input disabled: explicitly enable allow_raw_send and client approval"
+            crate::fault::ControlDenied::RawInput
         );
         self.audit
             .record(
@@ -50,7 +66,7 @@ impl DispatchGuard {
     pub async fn interrupt(&self, session: &str) -> Result<()> {
         ensure!(
             self.policy.interrupt_allowed(),
-            "interrupt disabled by local policy; nothing sent"
+            crate::fault::ControlDenied::Interrupt
         );
         self.audit
             .record(

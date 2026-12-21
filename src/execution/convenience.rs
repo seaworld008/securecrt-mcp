@@ -16,9 +16,11 @@ impl Engine {
             .timeout_ms
             .unwrap_or(30_000.min(self.config.bridge.max_command_timeout_ms));
         let max = p.max_bytes.unwrap_or(16_384);
-        let wait = p
-            .wait_ms
-            .unwrap_or((timeout + 2 * self.config.bridge.request_timeout_ms).min(50_000));
+        let wait = p.wait_ms.unwrap_or(
+            timeout
+                .saturating_add(2 * self.config.bridge.request_timeout_ms)
+                .min(50_000),
+        );
         ensure!((4..=65_536).contains(&max), "invalid max_bytes (4..65536)");
         ensure!(wait <= 60_000, "invalid wait_ms (0..60000)");
         ensure!(
@@ -64,7 +66,7 @@ impl Engine {
             drop(gate);
             return self.wait_result(&id, wait, max).await;
         }
-        if p.mode == CaptureMode::Posix && self.bridge.supports_fast().await? {
+        if p.mode == CaptureMode::Posix && self.bridge.features_for(&p.session).await?.fast {
             let job = self
                 .submit_internal(
                     ExecuteParams {
@@ -81,6 +83,8 @@ impl Engine {
                         prefer_native_log: p.prefer_native_log,
                     },
                     Some(fingerprint),
+                    None,
+                    wait,
                 )
                 .await?;
             drop(gate);
@@ -135,6 +139,8 @@ impl Engine {
                     prefer_native_log: p.prefer_native_log,
                 },
                 Some(fingerprint),
+                None,
+                wait,
             )
             .await?;
         let id = job["command_id"]
@@ -156,11 +162,9 @@ impl Engine {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let registry = self.inner.lock().await;
-            let job = registry.jobs.get(id).ok_or_else(|| fault::BridgeFault {
-                message: "unknown/expired command_id; never infer it was not executed".into(),
-                sent: None,
-            })?;
+            let mut registry = self.inner.lock().await;
+            registry.expire(self.config.bridge.job_retention_sec);
+            let job = registry.job(id)?;
             if !job.state.active() || Instant::now() >= until {
                 let mut result = job.snapshot();
                 let end = prefix_len(&job.output, max_bytes);
@@ -206,6 +210,8 @@ impl Engine {
     /// Graceful EOF only: drain already-sent work for at most two seconds. No new command,
     /// no interrupt and no implicit acknowledgement. Hard termination still needs recovery.
     pub async fn drain_on_disconnect(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.connectors.begin_shutdown();
         let until = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             let changed = self.changed.notified();
@@ -223,6 +229,7 @@ impl Engine {
             }
             let _ = tokio::time::timeout_at(until, changed).await;
         }
+        self.connectors.drain_until(until).await;
     }
     async fn gate_for(&self, session: &str) -> Arc<Mutex<()>> {
         let mut gates = self.run_gates.lock().await;

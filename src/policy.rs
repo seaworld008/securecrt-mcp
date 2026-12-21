@@ -83,11 +83,15 @@ impl PolicyEngine {
             );
         }
         if self.mode != "client" {
-            for (index, pattern) in HARD_DENY.iter().enumerate() {
-                if Regex::new(pattern)
-                    .expect("static guardrail regex")
-                    .is_match(cmd)
-                {
+            static LEGACY: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+            let rules = LEGACY.get_or_init(|| {
+                HARD_DENY
+                    .iter()
+                    .map(|p| Regex::new(p).expect("static guardrail regex"))
+                    .collect()
+            });
+            for (index, pattern) in rules.iter().enumerate() {
+                if pattern.is_match(cmd) {
                     return denied(&format!(
                         "builtin_guardrail[{index}]: legacy optional local policy"
                     ));
@@ -108,6 +112,21 @@ impl PolicyEngine {
         } else {
             denied("not in the finite safe grammar or an explicit full-command allow rule")
         }
+    }
+
+    // Inspect plaintext before constructing any transport representation.
+    // A generated command remains subject to the normal dispatch policy too.
+    pub(crate) fn check_document(&self, content: &str) -> Result<()> {
+        ensure!(self.mode != "observe", "observe mode disables execution");
+        ensure!(
+            !self.deny.iter().any(|p| p.is_match(content)),
+            "custom_deny_rule: plaintext matched an operator rule"
+        );
+        for line in content.lines().filter(|line| !line.trim().is_empty()) {
+            let decision = self.classify_command(line);
+            ensure!(decision.decision == Decision::Allow, "{}", decision.reason);
+        }
+        Ok(())
     }
 
     pub fn raw_send_allowed(&self) -> bool {
@@ -150,7 +169,7 @@ fn options(args: &[&str], flags: &[&str], values: &[&str], positionals: bool) ->
     true
 }
 
-fn safe_command(command: &str) -> bool {
+pub(crate) fn safe_command(command: &str) -> bool {
     // This is deliberately NOT a shell parser. Unknown syntax/options are denied.
     let words: Vec<_> = command.split_ascii_whitespace().collect();
     if words.is_empty() || words.len() > 64 {

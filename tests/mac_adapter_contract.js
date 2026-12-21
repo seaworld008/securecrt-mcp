@@ -383,6 +383,75 @@ class AttachmentLifetimeTests(unittest.TestCase):
         self.time=1000000;self.app=Crt()
         self.adapter=namespace['NativeAdapter'](self.app,now=lambda:self.time)
         self.sid=self.adapter.list_sessions()['sessions'][0]['id']
+    def test_discovery_expiry_idle_cleanup_and_clock_rollback(self):
+        stale = self.sid
+        self.time += 120001
+        self.adapter.maintain()
+        with self.assertRaisesRegex(Exception, 'stale_session'):
+            self.adapter.attach(stale)
+        sid = self.adapter.list_sessions()['sessions'][0]['id']
+        self.assertNotEqual(stale, sid)
+        aid = self.adapter.attach(sid)['attachment_id']
+        self.adapter.read_screen(sid)
+        self.time -= 1
+        self.adapter.maintain()
+        self.assertFalse(self.adapter.tokens)
+        with self.assertRaisesRegex(Exception, 'stale_attachment'):
+            self.adapter.heartbeat(aid)
+        self.assertFalse(self.app.tabs[0].Screen.sent)
+
+    def test_checked_frame_rejects_invisible_prompt_drift_and_consumed_proof(self):
+        aid = self.adapter.attach(self.sid)['attachment_id']
+        def checked(cid, **guard):
+            return self.adapter.checked_begin(self.sid, aid, 'printf checked', cid, 5000,
+                                              guard, completion_marker='END_owned')
+        def probe(cid):
+            token = self.adapter.read_screen(self.sid)['screen_token']
+            self.assertTrue(checked(cid, screen_token=token)['checked'])
+            self.assertTrue(self.adapter.end(cid, True)['verification_ready'])
+        screen = self.app.tabs[0].Screen
+        probe('probe1')
+        screen.text = 'changed behind the same prompt\nuser$ '
+        with self.assertRaisesRegex(Exception, 'stale_screen'):
+            checked('changed', verification_id='probe1')
+        self.assertEqual(len(screen.sent), 1)
+        probe('probe2')
+        self.assertTrue(checked('ok', verification_id='probe2')['checked'])
+        self.adapter.end('ok', True)
+        with self.assertRaisesRegex(Exception, 'target_unverified'):
+            checked('again', verification_id='probe2')
+        probe('probe3')
+        self.time += 30001
+        with self.assertRaisesRegex(Exception, 'stale_screen'):
+            checked('expired', verification_id='probe3')
+        self.assertEqual(len(screen.sent), 4)
+
+    def test_attachment_identity_and_token_owner_are_exact(self):
+        aid = self.adapter.attach(self.sid)['attachment_id']
+        with self.assertRaisesRegex(Exception, 'attachment_mismatch'):
+            self.adapter.prepare_and_begin('printf checked', 'wrong', 5000, 'other', aid)
+        token = self.adapter.read_screen(self.sid)['screen_token']
+        self.adapter.owner = 'other'
+        with self.assertRaisesRegex(Exception, 'stale_screen'):
+            self.adapter.begin(self.sid, token, 'user$', 'printf checked', 'bad', 5000)
+        self.assertFalse(self.app.tabs[0].Screen.sent)
+
+    def test_observed_drift_cannot_revive_an_old_proof_when_the_frame_returns(self):
+        aid = self.adapter.attach(self.sid)['attachment_id']
+        screen = self.app.tabs[0].Screen
+        token = self.adapter.read_screen(self.sid)['screen_token']
+        self.adapter.checked_begin(self.sid, aid, 'printf checked', 'probe', 5000,
+                                   dict(screen_token=token), completion_marker='END_owned')
+        self.assertTrue(self.adapter.end('probe', True)['verification_ready'])
+        before = screen.text
+        screen.text = 'observed drift\nuser$ '
+        self.assertFalse(self.adapter.read_screen(self.sid)['probe_frame_unchanged'])
+        screen.text = before
+        with self.assertRaisesRegex(Exception, 'target_unverified'):
+            self.adapter.checked_begin(self.sid, aid, 'printf checked', 'never', 5000,
+                                       dict(verification_id='probe'), completion_marker='END_owned')
+        self.assertEqual(len(screen.sent), 1)
+
     def test_heartbeat_keeps_same_native_binding_over_ten_minutes(self):
         view=self.adapter.attach(self.sid,mode='shared',expected_prompt='user$')
         for _ in range(12):
@@ -612,10 +681,13 @@ class PromptRebaseTests(unittest.TestCase):
         self.a.prepare_and_begin(attachment_id=self.aid, text='printf first',
                                  capture_id='first', runtime_ms=30000,
                                  completion_marker='END_owned')
-        self.elapsed = 0  # Redraw budgets measure time after the initial dispatch.
+        # Reset only the redraw stopwatch. The injected lease clock must keep
+        # advancing, otherwise this simulates an unrelated wall-clock rollback.
+        self.dispatched_ms = self.elapsed
+        self.elapsed = 0
 
     def now(self):
-        return 1000000 + self.elapsed
+        return 1000000 + getattr(self, 'dispatched_ms', 0) + self.elapsed
 
     def view(self, line, column=8, row=2, screen=None, columns=80):
         screen = screen or self.screen
@@ -1229,6 +1301,12 @@ class BufferedScreen(Screen):
         end=re.search(r'MCP_END_[a-f0-9]+',text)
         if begin and end:
             output=('log-line '+ 'x'*118+'\n')*1600 if 'many-lines' in text else ('中'*70000 if 'long-line' in text else 'hello')
+            if 'many-cn-lines' in text:
+                output = '\n'.join('行-%04d-中文' % i for i in range(2500))
+            if 'command uname -n' in text:
+                output = 'sdk-fixture\nfixture-user'
+                if 'MCP_TARGET_ENV' in text:
+                    output += '\nfixture-env'
             self.buffer='echoed envelope\n'+begin[0]+'\n'+output+'\n'+end[0]+' 0\n'
         else:
             self.buffer='stream-data\n'
@@ -1337,6 +1415,9 @@ class RepaintingApp(App):
 
 
 home=Path(sys.argv[2]); secret=json.loads((home/'bridge.json').read_text())
+# This worker enters serve() directly, so perform main()'s source measurement
+# on the exact adapter under test before advertising checked dispatches.
+namespace['SCRIPT_SHA256']=namespace['hashlib'].sha256(PATH.read_bytes()).hexdigest()
 stop=threading.Event();app=RepaintingApp(stop)
 original=namespace['handle_request']
 def handle(adapter,request,token):
@@ -1344,6 +1425,7 @@ def handle(adapter,request,token):
         assert request['token']==token
         p=request.get('params',{})
         if 'mode' in p:app.tabs[p.get('tab',0)].Screen.redraw_mode=p['mode']
+        if 'notice' in p:app.tabs[p.get('tab',0)].Screen.text=p['notice']+'\nuser$ '
         if p.get('buffered'):
             screen=BufferedScreen();screen.advance_redraw=lambda:None
             app.tabs[p.get('tab',0)].Screen=screen
@@ -1617,13 +1699,13 @@ async function compiledNative(binary) {
         mode: "exec",
       })
     ).session_id;
-    async function collect(command) {
+    async function collect(command, timeout_ms = 10000) {
       const job = await mcp.tool("connector_exec", {
         session_id: buffered,
         command,
         mode: "posix",
         wait_ms: 10000,
-        timeout_ms: 20000,
+        timeout_ms,
       });
       assert.equal(job.state, "completed");
       assert.equal(job.exit_code, 0);
@@ -1655,6 +1737,40 @@ async function compiledNative(binary) {
       long.text === "中".repeat(70000) + "\n",
       "native long UTF-8 line lost/duplicated bytes",
     );
+    const lines = await collect("many-cn-lines");
+    const expected = Array.from({length:2500}, (_, i) => "行-" + String(i).padStart(4, "0") + "-中文\n").join("");
+    assert.equal(lines.text === expected, true, "2,500 exact UTF-8 lines within original 10s");
+    assert.equal(lines.job.capture_may_be_incomplete, false);
+    const doctor = await mcp.tool("connector_doctor");
+    const adapter = doctor.backends.securecrt.instances[0];
+    assert.equal(adapter.strict_target, true, adapter.state);
+    const identity = {host:"sdk-fixture",user:"fixture-user",environment:"fixture-env",environment_source:"shell_variable"};
+    async function probe(op) {
+      const screen = await mcp.tool("connector_read_screen",{session_id:buffered,context_only:true});
+      const proof = await mcp.tool("connector_verify_target", {
+        session_id:buffered,operation_id:op,screen_token:screen.screen_token,expected:identity,
+        confirmed_idle:true,authorize_probe:true,timeout_ms:5000,
+      });
+      assert.equal(proof.verification?.eligible, true, proof.error_code);
+      assert.equal(proof.text,"");
+      return {identity,verification_id:proof.command_id};
+    }
+    const guarded = {session_id:buffered,command:"printf checked",mode:"posix",
+      operation_id:"mac-once",expected_target:await probe("mac-probe")};
+    const first = await mcp.tool("connector_exec",guarded);
+    assert.equal(first.state,"completed");
+    assert.equal(first.sent,true);
+    assert.equal((await mcp.tool("connector_exec",guarded)).command_id,first.command_id);
+    const used = await mcp.tool("connector_exec",{...guarded,operation_id:"mac-reuse"},true);
+    assert.equal(used.error.data.error_code,"verification_expired");
+    const proof = await probe("mac-drift-probe");
+    const beforeDrift = (await debug()).tabs[2].sent.length;
+    await debug({tab:2,notice:"nested shell changed with same prompt"});
+    const drift = await mcp.tool("connector_exec",{...guarded,operation_id:"mac-drift",expected_target:proof});
+    assert.equal(drift.sent,false);
+    assert.equal(drift.error_code,"stale_screen");
+    assert.equal((await debug()).tabs[2].sent.length,beforeDrift);
+    console.log("PASS: Mac TCP fixture, 2500 Chinese lines within 10s, explicit identity, single-use guarded send, same-prompt drift rejected");
     console.log(
       "PASS: actual Mac SDK adapter bulk capture, 1600 rows/210000 UTF-8 bytes, exact native output and bounded poll RPC count",
     );

@@ -1,5 +1,12 @@
 > 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `mcp-securecrt.py` 原生层，工具均为 JS/Rust。
 
+## Bundle layout and project site
+
+The v0.7.0 ZIP keeps the executable, notices, client helpers, migration notes and current user guides. Developer-only references link to the corresponding source tag. Windows users open `Start.cmd`, with direct launchers under `tools/`. `export-portable` produces the same independent JScript pair offline. macOS includes `install.command` and the native Python entry. Linux includes `install.sh`.
+
+Run `node tests/pages_smoke.js` with Node 22. The public site in `dist/pages` uses the package version, the two eight-line setup prompts and the four release targets. Inspect both languages and confirm all four downloads before announcing it. In the repository's Pages settings choose GitHub Actions. After verifying the stable release and its tag, dispatch [Project Pages](https://github.com/seaworld008/securecrt-mcp/actions/workflows/pages.yml) on the reviewed main revision. The build checks the current main SHA and published assets. Only static site files are uploaded. Confirm the deployment result and fetch the Chinese and English pages. Deployment never changes the release or installs software.
+
+## Verification
 # Release process
 
 The release workflow builds Windows x86_64, Linux x86_64, macOS ARM64 and macOS Intel archives. Intel macOS is cross-built on the selected macOS runner; compilation is not a native Intel desktop test. Other architectures/packagers are not claimed.

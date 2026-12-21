@@ -1,8 +1,12 @@
-# Windows setup and launch
+# Start here
 
 [简体中文](START-HERE.md) · [Full installation guide](docs/installation.en.md)
 
-Choose Windows x64 from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify the source and `SHA256SUMS`, and extract the full ZIP. Use the same Windows account as your licensed terminal and Codex. No additional Python, Node or Rust installation is needed.
+Choose your system and architecture from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify the source and `SHA256SUMS`, and extract the full ZIP into a fresh directory.
+
+**macOS and Linux**. For Codex, run `./securecrt-mcp install` in the extracted folder. Other clients use `./securecrt-mcp init` and register `serve` separately. On macOS load `mcp-securecrt.py` from the location shown by `paths` inside SecureCRT. On Linux select OpenSSH explicitly. See [installation and upgrades](docs/installation.en.md).
+
+**Windows x64**. Open `Start.cmd`. Choose 1 for Codex with SecureCRT, 2 for Codex with Xshell or 3 for installation only. Use 4 for Claude and other clients. For existing setups choose 5 or 6 to start, 7 to check status or 0 to exit. All direct `.cmd` launchers below are in `tools`. Use the same Windows account as your licensed terminal and Codex. No additional Python, Node or Rust installation is needed.
 
 ## First use with Codex
 
@@ -30,6 +34,10 @@ Run both product launchers if you use both. Reinstallation preserves policies, t
 | Normally stop a single confirmed-idle host | `stop-securecrt.cmd` or `stop-xshell.cmd` |
 
 Each terminal process has its own bridge. Refresh `connector_list` after adding or closing SecureCRT tabs. Run the launcher again to include a new process. Matching online bridges are reused. Rediscover and rebind after closing and reopening even an identically named window. Xshell exposes the current session and verifiable named sessions. Unsaved or duplicate names can limit discovery.
+
+## Optional standalone scripts
+
+Choose 8 or run `securecrt-mcp.exe export-portable` from a fresh directory to generate `portable/mcp-securecrt.js` and `portable/mcp-xshell.js` offline. Export leaves application configuration untouched. A repeat verifies both files and refuses to overwrite changes. Keep customized files and export into a fresh folder. Standalone scripts use the terminal environment. For managed installations prefer the entries printed by `show-paths.cmd`.
 
 ## Native menu fallback
 

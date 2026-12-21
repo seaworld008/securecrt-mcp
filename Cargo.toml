@@ -1,12 +1,12 @@
 [package]
 name = "securecrt-mcp"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A security-conscious MCP server for controlling existing SecureCRT sessions through an in-process bridge."
+description = "Local MCP tools for existing SecureCRT and Xshell sessions, with optional OpenSSH support."
 license = "MIT"
 repository = "https://github.com/seaworld008/securecrt-mcp"
-homepage = "https://github.com/seaworld008/securecrt-mcp"
+homepage = "https://seaworld008.github.io/securecrt-mcp/"
 readme = "README.md"
 keywords = ["mcp", "securecrt", "ssh", "sre", "automation"]
 categories = ["command-line-utilities", "network-programming"]
