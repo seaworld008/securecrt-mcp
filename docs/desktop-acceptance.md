@@ -13,6 +13,8 @@ Mac 2026-10-09 两 Tab 完整矩阵及原生 UI 已通过，见[脱敏 Mac 回�
 按 Tab 顺序运行，并另测同时执行隔离；原生日志通过并行完整矩阵。回执保留
 默认 `ReadString` 混合并行压力测试的超时边界，不把分项通过表述为该压力场景通过。
 
+0.6.0 的 [Windows 安装、重复启动与多进程实测](acceptance/windows-lifecycle-0.6.0.md)记录了 SecureCRT 真实窗口和本机 SSH 中继的测试边界。Xshell 本轮覆盖了适配器、Windows 脚本宿主、程序探测和菜单资源，真实登录和桌面操作仍需单独验收。
+
 ## 入口与统一接口
 
 所有客户端使用同一个 Rust 核心和 `connector_*` 工具协议。Windows 共用
