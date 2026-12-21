@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 
-PATH = Path(sys.argv[1]) / 'bridge' / 'securecrt_bridge.py'
+PATH = Path(sys.argv[1]) / 'bridge' / 'mcp-securecrt.py'
 # Import definitions from the old script without launching its server.
 namespace = {'__name__': 'adapter_under_test', '__file__': str(PATH)}
 source = PATH.read_text(encoding='utf-8')
@@ -112,6 +112,42 @@ const nativeContract =
         return dict(session=self.sid, screen_token=screen['screen_token'],
                     expected_prompt='user$', text='printf hello', capture_id='op-1',
                     runtime_ms=10000)
+
+    def test_two_four_two_reopen_and_repeated_churn(self):
+        def discover():
+            return {row['caption']: row['id'] for row in self.adapter.list_sessions()['sessions']}
+        pair = discover()
+        old = self.adapter.attach(pair['test-b'], mode='observe')['attachment_id']
+        self.crt.tabs.extend([Tab(self.crt, 'test-c'), Tab(self.crt, 'test-d')])
+        four = discover()
+        self.assertEqual(len(four), 4)
+        self.assertEqual(pair['test-a'], four['test-a'])
+        del self.crt.tabs[1:3]
+        self.assertEqual(discover(), {'test-a': self.sid, 'test-d': four['test-d']})
+        self.crt.tabs.extend([Tab(self.crt, 'test-b'), Tab(self.crt, 'test-c')])
+        reopened = discover()
+        self.assertNotEqual(pair['test-b'], reopened['test-b'])
+        with self.assertRaisesRegex(Exception, 'stale_attachment'):
+            self.adapter.heartbeat(old)
+        for _ in range(160):
+            self.crt.tabs.append(Tab(self.crt, 'temporary'))
+            self.assertEqual(discover()['test-d'], four['test-d'])
+            self.crt.tabs.pop()
+            self.assertEqual(discover(), reopened)
+        self.assertEqual(len(self.adapter.sessions), 4)
+        self.assertTrue(all(not tab.Screen.sent for tab in self.crt.tabs))
+
+    def test_discovery_validates_each_retained_tab_a_bounded_number_of_times(self):
+        self.crt.tabs.extend(Tab(self.crt, 'more-' + str(i)) for i in range(60))
+        self.adapter.list_sessions()
+        original = self.adapter._alive
+        visited = []
+        def alive(entry):
+            visited.append(entry)
+            return original(entry)
+        self.adapter._alive = alive
+        self.assertEqual(len(self.adapter.list_sessions()['sessions']), len(self.crt.tabs))
+        self.assertLessEqual(len(visited), 4 * len(self.crt.tabs))
 
     def test_handles_survive_reorder_without_retargeting(self):
         old = self.crt.tabs[0]

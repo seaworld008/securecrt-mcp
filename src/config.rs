@@ -8,10 +8,10 @@ use std::{
 pub const PROTOCOL: u32 = 2;
 pub const MAX_FRAME: usize = 262_144;
 #[cfg(not(windows))]
-pub const BRIDGE_SCRIPT_FILE: &str = "securecrt_bridge.py";
+pub const BRIDGE_SCRIPT_FILE: &str = "mcp-securecrt.py";
 #[cfg(windows)]
-pub const BRIDGE_SCRIPT_FILE: &str = "securecrt-mcp-securecrt.js";
-pub const XSHELL_INSTALLED_SCRIPT_FILE: &str = "securecrt-mcp-xshell.js";
+pub const BRIDGE_SCRIPT_FILE: &str = "mcp-securecrt.js";
+pub const XSHELL_INSTALLED_SCRIPT_FILE: &str = "mcp-xshell.js";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -104,7 +104,14 @@ pub struct BridgeSecret {
     pub ipc_dir: Option<String>,
 }
 
+// A fixed installed script can be loaded by a terminal opened before setup.
+// Only the one-shot portable-init command supplies this root.
+pub(crate) static INSTALLED_ENTRY_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub fn app_dir() -> Result<PathBuf> {
+    if let Some(path) = INSTALLED_ENTRY_HOME.get() {
+        return Ok(path.clone());
+    }
     if let Some(path) = env::var_os("SECURECRT_MCP_HOME") {
         let path = PathBuf::from(path);
         ensure!(path.is_absolute(), "SECURECRT_MCP_HOME must be absolute");
@@ -131,37 +138,68 @@ pub fn xshell_bridge_config_path() -> Result<PathBuf> {
     Ok(app_dir()?.join("xshell_bridge.json"))
 }
 pub fn xshell_ipc_dir_path() -> Result<PathBuf> {
-    Ok(app_dir()?.join("xshell-ipc"))
+    Ok(app_dir()?.join("xshell-native-ipc"))
 }
 pub fn xshell_bridge_script_path() -> Result<PathBuf> {
     xshell_installed_script_path()
 }
-pub fn xshell_script_dir_path() -> Result<PathBuf> {
-    if env::var_os("SECURECRT_MCP_HOME").is_some() {
-        return Ok(app_dir()?.join("xshell-scripts"));
+pub(crate) fn script_override(name: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = env::var_os(name).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    ensure!(
+        path.is_absolute()
+            && path
+                .components()
+                .all(|p| p != std::path::Component::ParentDir),
+        "{name} must be an absolute directory"
+    );
+    Ok(Some(path))
+}
+
+pub fn xshell_script_dirs() -> Result<Vec<PathBuf>> {
+    let own = app_dir()?.join("xshell-scripts");
+    if let Some(dir) = script_override("SECURECRT_MCP_XSHELL_SCRIPTS")? {
+        return Ok(if dir == own {
+            vec![own]
+        } else {
+            vec![dir, own]
+        });
     }
-    let home = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .context("HOME/USERPROFILE is unavailable")?;
-    let home = PathBuf::from(home);
-    let candidates = [
-        home.join("Documents")
-            .join("NetSarang Computer")
-            .join("8")
-            .join("Xshell")
-            .join("Scripts"),
-        home.join("OneDrive")
-            .join("Documents")
-            .join("NetSarang Computer")
-            .join("8")
-            .join("Xshell")
-            .join("Scripts"),
-    ];
-    Ok(candidates
-        .iter()
-        .find(|path| path.is_dir())
-        .cloned()
-        .unwrap_or_else(|| candidates[0].clone()))
+    // Launchers explicitly export even the default app home. Keep updating
+    // its native script mirrors while isolating genuinely custom homes.
+    let Some(profile) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) else {
+        return Ok(vec![own]);
+    };
+    let home = PathBuf::from(profile);
+    if app_dir()? != home.join(".securecrt-mcp") {
+        return Ok(vec![own]);
+    }
+    let documents = [home.join("Documents"), home.join("OneDrive/Documents")];
+    let mut dirs = Vec::new();
+    // Check only known data roots. Never traverse session/configuration files.
+    for version in (5..=12).rev() {
+        for doc in &documents {
+            let base = doc
+                .join("NetSarang Computer")
+                .join(version.to_string())
+                .join("Xshell");
+            if base.is_dir() {
+                dirs.push(base.join("Scripts"))
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(documents[0].join("NetSarang Computer/8/Xshell/Scripts"));
+    }
+    dirs.push(own);
+    Ok(dirs)
+}
+pub fn xshell_script_dir_path() -> Result<PathBuf> {
+    xshell_script_dirs()?
+        .into_iter()
+        .next()
+        .context("no Xshell entry directory")
 }
 pub fn xshell_installed_script_path() -> Result<PathBuf> {
     Ok(xshell_script_dir_path()?.join(XSHELL_INSTALLED_SCRIPT_FILE))

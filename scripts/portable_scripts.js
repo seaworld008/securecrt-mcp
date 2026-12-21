@@ -33,7 +33,7 @@ function windowsScripts(repository, binary) {
     launcher;
   return Object.fromEntries(
     ["xshell", "securecrt"].map((backend) => [
-      "securecrt-mcp-" + backend + ".js",
+      "mcp-" + backend + ".js",
       Buffer.from(
         (backend === "securecrt"
           ? '# $language = "JScript"\n# $interface = "1.0"\n'

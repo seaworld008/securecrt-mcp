@@ -55,7 +55,7 @@ function anchors(content) {
 }
 function run() {
   const source = fs.readFileSync(
-    path.join(root, "bridge/securecrt_bridge.py"),
+    path.join(root, "bridge/mcp-securecrt.py"),
     "utf8",
   );
   assert.equal(
@@ -88,6 +88,10 @@ function run() {
   for (const name of ["README.md", "README.en.md", "README.zh-CN.md"]) {
     const content = readFile(path.join(root, name));
     const english = name === "README.en.md";
+    for (const entry of ["mcp-securecrt.js","mcp-xshell.js","mcp-securecrt.py",
+      "install-and-start-securecrt.cmd","install-and-start-xshell.cmd","terminal-status.cmd","update.cmd"]) {
+      assert(content.includes("`"+entry+"`"),name+" lacks current launcher "+entry);
+    }
     assert(
       content.split("\n")[2].startsWith(
         "[简体中文](README.md) · [English](README.en.md)",

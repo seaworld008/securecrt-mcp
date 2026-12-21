@@ -10,7 +10,7 @@ async function lifecycleAdapterIdentity(binary, backend, target) {
   assert.equal(identities.length, 1, "lifecycle target must identify exactly one bridge");
   const identity = identities[0],
     source = identity.expected_sha256 === hash(path.join(__dirname, "../bridge/windows_bridge.js"))
-      ? "bridge/windows_bridge.js" : "bridge/securecrt_bridge.py";
+      ? "bridge/windows_bridge.js" : "bridge/mcp-securecrt.py";
   assert.equal(identity.running_sha256, hash(path.join(__dirname, "..", source)));
   return {adapter_source: source, adapter_sha256: identity.running_sha256};
 }

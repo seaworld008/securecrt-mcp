@@ -1,53 +1,62 @@
-# Windows: start here
+# Windows setup and launch
 
 [简体中文](START-HERE.md) · [Full installation guide](docs/installation.en.md)
 
-For Windows bundles containing the `.cmd` launchers below. Verify the package source and accompanying SHA-256, then **extract the entire ZIP** to a stable directory. Install SecureCRT or Xshell and an MCP client separately. End users do not need Rust, Node or Python, or to provide SSH passwords again. This bundle contains the MCP tool, not terminal applications or licenses.
+Choose Windows x64 from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify the source and `SHA256SUMS`, and extract the full ZIP. Use the same Windows account as your licensed terminal and Codex. No additional Python, Node or Rust installation is needed.
 
 ## First use with Codex
 
-1. Double-click **`install.cmd`** as the Windows account normally running your client and terminal; do not choose Run as administrator unnecessarily. It installs into the user directory and adds the Codex entry while preserving other settings. The window stays open with results and script paths. Continue after `Local installation checked`. The default application directory is `%USERPROFILE%\.securecrt-mcp`. These local checks do not require a running bridge.
-2. Open your terminal and log into your own test server. Wait for an idle shell prompt; password prompts, running commands and editors are not idle shells.
-3. Double-click **`show-paths.cmd`** and load the indicated file **inside the terminal**. Do not double-click `.js` in Explorer or start a separate `/SCRIPT` window instead of the authenticated tab.
-4. Reload Codex MCP, restarting Codex if needed. Confirm that the `securecrt` service and tools such as `connector_list` appear. The client starts the MCP server automatically; do not launch the EXE manually or keep a separate `serve` window open.
-5. Run **`check-securecrt.cmd`** or **`check-xshell.cmd`** for the application you use. Load and check both separately when using both. Diagnostics alone do not prove command execution; some capabilities need observed API calls, as described below.
-6. Authorize one harmless test on a named idle test tab. Use the prompt below with the correct application/tab name. Review client approvals, then verify the marker, `completed`, `sent=true` and exit code `0`. If the outcome is uncertain, inspect the original tab; do not replay automatically.
+| Goal | Double-click |
+| --- | --- |
+| Install, register with Codex and start SecureCRT MCP | `install-and-start-securecrt.cmd` |
+| Install, register with Codex and start Xshell MCP | `install-and-start-xshell.cmd` |
+| Install or repair without opening a terminal | `install.cmd` |
 
-| Terminal | Menu | File shown by `paths` |
+Run both product launchers if you use both. Reinstallation preserves policies, tokens, approvals and unrelated MCP settings. The default home is `%USERPROFILE%\.securecrt-mcp`. Where permitted, the default installer creates a **SecureCRT MCP** folder in the Windows Start Menu.
+
+1. With no terminal open, the launcher tries to start a verified executable. Multiple copies or unsigned portable programs require explicit selection. Complete licensing, login, MFA and host-key prompts yourself.
+2. For existing windows, match the title, PID and version. Choose only authorized idle windows. Enter `1,3` for two entries, `ALL` to confirm the whole displayed list, or `0` to cancel. Inspect pending work on its original tab first.
+3. Reload Codex MCP. Run `terminal-status.cmd` to check the installed entry, version and live hosts. Connect your test session normally, then use `connector_list`. Some native checks remain incomplete until a connected tab and observed API calls are available.
+
+## Daily use
+
+| Task | Entry |
+| --- | --- |
+| Start or add running windows | `start-securecrt.cmd` or `start-xshell.cmd` |
+| Check applications, installed entries and online versions | `terminal-status.cmd` |
+| Show exact paths | `show-paths.cmd` |
+| Run deeper diagnostics | `check-securecrt.cmd` or `check-xshell.cmd` |
+| Check the latest stable release / upgrade managed setup | `check-update.cmd` / `update.cmd` |
+| Normally stop a single confirmed-idle host | `stop-securecrt.cmd` or `stop-xshell.cmd` |
+
+Each terminal process has its own bridge. Refresh `connector_list` after adding or closing SecureCRT tabs. Run the launcher again to include a new process. Matching online bridges are reused. Rediscover and rebind after closing and reopening even an identically named window. Xshell exposes the current session and verifiable named sessions. Unsaved or duplicate names can limit discovery.
+
+## Native menu fallback
+
+After an uncertain launch, check `terminal-status.cmd` before another attempt. When a login prompt, permissions or a menu variant prevents automatic loading, wait for the intended window to be idle and select the file printed by `show-paths.cmd` in its application.
+
+| Terminal | Menu | New entry |
 | --- | --- | --- |
-| SecureCRT | Script → Run | `bridge_script`: `securecrt-mcp-securecrt.js` |
-| Xshell | Tools → Script → Run Script | `xshell_installed_script`: `securecrt-mcp-xshell.js` |
+| SecureCRT | Script → Run | `mcp-securecrt.js` |
+| Xshell | Tools → Script → Run Script | `mcp-xshell.js` |
+
+Never double-click a script in Explorer. Select the new name after upgrading. The terminal owns its recent-script history. The launcher does not type passwords, dismiss security prompts or take over a previous generation.
+
+## Upgrade and recovery
+
+Online updates require GitHub. Offline, use `install.cmd` in a newly verified bundle. Existing processes keep running. After all work is confirmed complete, stop the old bridges individually, load the new entries and reload MCP. Recheck each PID. Do not retry uncertain commands. See [upgrade and rollback](docs/installation.en.md#upgrade).
+
+## Claude or another client only
+
+Use `initialize-only.cmd`, retain the extracted directory, then follow the [Claude guide](docs/clients/claude.en.md) to register the absolute executable path, `serve` and the same home. Use `start-securecrt.cmd` or `start-xshell.cmd` without the Codex installer.
+
+## Verification prompt
+
+Replace the target first and retain normal client approvals.
 
 ```text
-List sessions through securecrt MCP and select only [application / test tab name].
-I confirm this tab is connected and idle, and authorize one printf 'MCP_TEST_OK\n'.
-Read the prompt first, then send once and verify output, state and exit code.
-Stop on ambiguous targets, prompt mismatch or unknown outcome. Do not replay or send Ctrl+C.
+List sessions via securecrt MCP. Use only my specified [product, window and tab].
+I confirm an idle, logged-in POSIX test shell and authorize one printf 'MCP_TEST_OK\n'.
+Inspect the screen and prompt first. Check output, delivery and exit status.
+For ambiguity, changed context or an unknown result, stop without replay or Ctrl+C.
 ```
-
-Load one script per SecureCRT process for its connected tabs. Do not assume one Xshell script covers every window or tab: use actual `connector_list` results. For another intended idle tab, load its script and rediscover. Do not repeatedly cancel/reload a running bridge.
-
-## Later use
-
-Install once. While the terminal and script remain open, rediscover sessions through your AI client. Closing the terminal stops the script; after your next login, load it again through the menu. A running MCP server does not imply a running terminal bridge. Keep the authenticated terminal open.
-
-To stop, first confirm that no command is running or unresolved, then open `stop-securecrt.cmd` or `stop-xshell.cmd` and confirm. A bridge supporting normal stop exits naturally and preserves SSH logins, avoiding SecureCRT's native `Script Cancelled` warning. With multiple online bridges, choose one by its terminal label and instance ID or enter `0` to cancel; stopping is never broadcast. CLI `--instance` also selects one explicitly. Older bridges require one idle native cancellation and reload to upgrade. Inspect an unknown stop outcome instead of automatically retrying.
-
-## Claude or another MCP client only
-
-Run **`initialize-only.cmd` instead of `install.cmd`**. It does not write Codex configuration. Keep the extracted directory at a stable path and follow the [Claude guide](docs/clients/claude.en.md): absolute EXE path, `serve` argument and the same application directory reported by `paths`. Other clients also use stdio. Then load the terminal script, reload your client and verify as above. This route does not automatically configure all clients.
-
-## Troubleshooting and upgrades
-
-| Symptom | Action |
-| --- | --- |
-| Installation fails | Keep the error and confirm complete extraction. If the old EXE is locked, stop its MCP client before upgrading; preserve SSH logins. Do not use `init --force`. |
-| `Terminal bridge is not running` | Run the correct `.js` through the authenticated terminal's menu. Installation does not load native scripts. |
-| `unknown_apis` or non-tier_1 support | Read the reasons. Methods not yet called may be unknown; if this is the only issue, use the explicitly authorized single test above, then diagnose again. Resolve missing APIs, script errors or identity mismatches first. Unknown/tier_2 is not full certification. |
-| Diagnostics work but AI tools are absent | Reload the client/MCP; check account and configuration location. Existing tool restrictions and approvals remain in effect. |
-| Tools appear but the desired tab does not | Check connection state, application/window and actual bridge scope, then rediscover. |
-| Custom home cannot find the bridge | Launchers respect inherited `SECURECRT_MCP_HOME`; they do not reset it. Terminal and AI client must use the same directory. An already running terminal does not inherit later environment changes. See [application directory](docs/installation.en.md#2-choose-the-application-directory-and-client). |
-
-For upgrades, wait until the intended terminal is idle and previous work is resolved, normally stop the bridge, stop the MCP client, and run the new package installer. Load the new entry, then restart the client and check. Only older bridges without normal stop need one native cancellation (in SecureCRT, return to the original launching tab). Preserve configuration, tokens, logins and the old package. Updating files does not reload running bridges.
-
-Share only versions, errors, exit codes and sanitized results when reporting issues, not tokens, server details, screen history or private configuration. See [Agent workflow](docs/agent-usage.en.md) for further usage.

@@ -270,7 +270,7 @@ WScript.Echo("PASS: classic JScript SHA/JSON and COM extraction");
             PATH: path.join(windir, engine),
           };
         let entry =
-          generated["securecrt-mcp-" + backend + ".js"].toString("ascii");
+          generated["mcp-" + backend + ".js"].toString("ascii");
         if (backend === "securecrt")
           entry = entry.split("\n").slice(2).join("\n");
         entry = entry
@@ -356,11 +356,11 @@ WScript.Echo("PASS: classic JScript SHA/JSON and COM extraction");
           );
           assert(
             fs.existsSync(
-              path.join(profile, "xshell-scripts/securecrt-mcp-xshell.js"),
+              path.join(profile, "xshell-scripts/mcp-xshell.js"),
             ),
           );
           assert(
-            fs.existsSync(path.join(profile, "securecrt-mcp-securecrt.js")),
+            fs.existsSync(path.join(profile, "mcp-securecrt.js")),
           );
           assert(
             fs.readFileSync(path.join(profile, "config.toml")).equals(config),

@@ -4,6 +4,8 @@ mod config;
 mod connector;
 mod critical;
 mod daemon;
+#[cfg(windows)]
+mod desktop;
 mod digest;
 mod execution;
 mod fault;
@@ -24,8 +26,8 @@ use audit::AuditLog;
 use bridge::BridgeClient;
 use clap::{Parser, Subcommand};
 use config::{
-    BridgeSecret, Config, MAX_FRAME, PROTOCOL, app_dir, bridge_config_path, bridge_script_path,
-    config_path, load_bridge_secret, load_xshell_bridge_secret, xshell_bridge_config_path,
+    Config, PROTOCOL, app_dir, bridge_config_path, bridge_script_path, config_path,
+    load_bridge_secret, load_xshell_bridge_secret, xshell_bridge_config_path,
     xshell_bridge_script_path, xshell_installed_script_path, xshell_ipc_dir_path,
 };
 use execution::Engine;
@@ -33,9 +35,8 @@ use policy::PolicyEngine;
 use rmcp::ServiceExt;
 use server::SecureCrtServer;
 use std::{fs, io::Write, path::Path};
-use uuid::Uuid;
 
-const BRIDGE_SCRIPT: &str = include_str!("../bridge/securecrt_bridge.py");
+const BRIDGE_SCRIPT: &str = include_str!("../bridge/mcp-securecrt.py");
 const WINDOWS_BRIDGE_SCRIPT: &str = include_str!("../bridge/windows_bridge.js");
 
 #[derive(Parser)]
@@ -59,9 +60,31 @@ enum Command {
         manifest: std::path::PathBuf,
         #[arg(long)]
         expected_sha256: String,
+        #[arg(long)]
+        installed_entry: bool,
     },
     /// Install the binary, platform bridge and an additive Codex configuration.
     Install,
+    /// Discover desktop applications, installed entry integrity and live adapter versions.
+    #[cfg(windows)]
+    Terminals {
+        /// Print the interactive Windows overview instead of JSON.
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Check the project's stable GitHub release. Network access only on explicit request.
+    #[cfg(windows)]
+    Update {
+        /// Verify the downloaded binary and apply the complete managed installation.
+        #[arg(long, conflicts_with = "verify_only")]
+        apply: bool,
+        /// Verify both archive digests and executable format, then discard the download.
+        #[arg(long)]
+        verify_only: bool,
+    },
+    /// Start or reuse the native bridge. Never reconnect, stop or type into a terminal.
+    #[cfg(windows)]
+    Start(desktop::Start),
     /// Normally stop one idle Windows bridge, preserving terminal SSH connections.
     StopNativeHost {
         #[arg(long, default_value="securecrt", value_parser=["securecrt", "xshell"])]
@@ -107,7 +130,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Upgrade the embedded adapter with a backup, without resetting policy or rotating the token.
+    /// Refresh standalone bridge entries without writing Codex. Use install for a managed version change.
     Upgrade,
     /// Check configuration, embedded adapter and (unless --offline) the actual SecureCRT runtime.
     Doctor {
@@ -163,7 +186,21 @@ async fn main() -> Result<()> {
             backend,
             manifest,
             expected_sha256,
+            installed_entry,
         } => {
+            if installed_entry {
+                let root = manifest.parent().context("invalid entry root")?;
+                ensure!(root.is_absolute(), "installed root must be absolute");
+                if std::env::var_os("SECURECRT_MCP_HOME").is_some() {
+                    ensure!(
+                        app_dir()? == root,
+                        "terminal home conflicts with installed script"
+                    );
+                }
+                config::INSTALLED_ENTRY_HOME
+                    .set(root.to_path_buf())
+                    .map_err(|_| anyhow::anyhow!("entry already initialized"))?;
+            }
             portable::initialize_portable(&backend, &manifest, &expected_sha256)?;
         }
         Command::RepairNativeHost {
@@ -230,7 +267,16 @@ async fn main() -> Result<()> {
             }
             ended?;
         }
+        #[cfg(not(windows))]
         Command::Install => installation::install()?,
+        #[cfg(windows)]
+        Command::Install => desktop::install().await?,
+        #[cfg(windows)]
+        Command::Terminals { summary } => desktop::status(summary).await?,
+        #[cfg(windows)]
+        Command::Update { apply, verify_only } => desktop::update::run(apply, verify_only).await?,
+        #[cfg(windows)]
+        Command::Start(args) => desktop::start(args).await?,
         Command::StopNativeHost {
             backend,
             instance,
@@ -342,8 +388,8 @@ async fn main() -> Result<()> {
                 .await?;
             local_cli::emit(&client.stop_native_host(&selected).await?)?;
         }
-        Command::Init { force } => initialize(force)?,
-        Command::Upgrade => initialize(false)?,
+        Command::Init { force } => installation::initialize(force)?,
+        Command::Upgrade => installation::initialize(false)?,
         Command::Doctor {
             backend,
             offline,
@@ -424,6 +470,15 @@ async fn main() -> Result<()> {
 
 fn reject_symlink(path: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "refusing reparse point: {}",
+                path.display()
+            );
+        }
         ensure!(
             !meta.file_type().is_symlink(),
             "refusing symlink: {}",
@@ -447,128 +502,6 @@ fn native_choice_text(value: &str) -> String {
         }
     }
     displayed
-}
-
-fn replace_with_backup(path: &Path, contents: &str) -> Result<()> {
-    reject_symlink(path)?;
-    if path.exists() && fs::read(path)? == contents.as_bytes() {
-        return Ok(());
-    }
-    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    let backup = path.with_extension(format!("{}.bak", Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    let had_old = path.exists();
-    if had_old {
-        fs::rename(path, &backup)?;
-    }
-    if let Err(error) = fs::rename(&temporary, path) {
-        if had_old {
-            let _ = fs::rename(&backup, path);
-        }
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
-    }
-    if had_old {
-        println!("backup={}", backup.display());
-    }
-    Ok(())
-}
-
-fn initialize(force: bool) -> Result<()> {
-    let dir = app_dir()?;
-    reject_symlink(&dir)?;
-    fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    }
-    let config_file = config_path()?;
-    reject_symlink(&config_file)?;
-    if !config_file.exists() || force {
-        replace_with_backup(&config_file, &toml::to_string_pretty(&Config::default())?)?;
-    }
-    let config = Config::load()?;
-    let secret_file = bridge_config_path()?;
-    reject_symlink(&secret_file)?;
-    let mut secret = if secret_file.exists() && !force {
-        load_bridge_secret()?
-    } else {
-        BridgeSecret {
-            host: config.bridge.host.clone(),
-            port: config.bridge.port,
-            token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-            max_request_bytes: MAX_FRAME,
-            ipc_dir: None,
-        }
-    };
-    // A changed localhost port follows configuration without rotating the existing secret.
-    secret.host = config.bridge.host.clone();
-    secret.port = config.bridge.port;
-    replace_with_backup(&secret_file, &serde_json::to_string_pretty(&secret)?)?;
-    #[cfg(not(windows))]
-    replace_with_backup(&bridge_script_path()?, BRIDGE_SCRIPT)?;
-    #[cfg(windows)]
-    {
-        // Both Windows clients use authenticated native file IPC; preserve
-        // tokens and existing chosen directories, never deploy Python scripts.
-        let mut native_secret = load_bridge_secret()?;
-        if native_secret.ipc_dir.is_none() {
-            native_secret.ipc_dir = Some(dir.join("securecrt-native-ipc").display().to_string());
-            replace_with_backup(&secret_file, &serde_json::to_string_pretty(&native_secret)?)?;
-        }
-        let xshell_secret_file = xshell_bridge_config_path()?;
-        let xshell_secret = if xshell_secret_file.exists() && !force {
-            load_xshell_bridge_secret()?
-        } else {
-            BridgeSecret {
-                host: config.bridge.host.clone(),
-                port: config
-                    .bridge
-                    .port
-                    .checked_add(1)
-                    .context("bridge port is too high for Xshell")?,
-                token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-                max_request_bytes: MAX_FRAME,
-                ipc_dir: Some(dir.join("xshell-native-ipc").display().to_string()),
-            }
-        };
-        replace_with_backup(
-            &xshell_secret_file,
-            &serde_json::to_string_pretty(&xshell_secret)?,
-        )?;
-    }
-    #[cfg(windows)]
-    portable::install_scripts()?;
-    println!(
-        "securecrt-mcp {} initialized at {}",
-        env!("CARGO_PKG_VERSION"),
-        dir.display()
-    );
-    println!(
-        "Policy/token preserved unless --force was used. Backups may contain secrets; keep them private."
-    );
-    #[cfg(not(windows))]
-    println!(
-        "Stop the old adapter with Script > Cancel, then Script > Run: {}",
-        bridge_script_path()?.display()
-    );
-    #[cfg(windows)]
-    println!("When idle, stop the old bridge and load the native script entry above.");
-    println!(
-        "Run doctor, reload Codex, list sessions again. Old session handles are intentionally invalid."
-    );
-    Ok(())
 }
 
 async fn doctor(offline: bool) -> Result<()> {
@@ -690,7 +623,7 @@ async fn doctor_native(backend: &str, offline: bool, instance: Option<&str>) -> 
     )?;
     ensure!(
         !failed,
-        "one or more native runtimes require repair; see per-instance support reports"
+        "native checks incomplete. For native_probe_incomplete_or_no_tab, connect an authorized test tab and verify its capabilities. Inspect per-instance reports for other errors"
     );
     Ok(())
 }

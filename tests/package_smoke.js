@@ -57,6 +57,10 @@ function run(binary, target) {
   ])
     assert(members.has(guide), "archive lacks Agent documentation: " + guide);
   assert.equal(members.size, expected.length);
+  for (const old of ["securecrt-mcp-securecrt.js","securecrt-mcp-xshell.js","bridge/securecrt_bridge.py"]) {
+    assert(!members.has(old),"retired script was republished");
+  }
+  if (!target.toLowerCase().includes("windows")) assert(members.has("bridge/mcp-securecrt.py"));
   for (const e of expected)
     assert(
       members.get(e.name)?.equals(e.data),
@@ -65,12 +69,14 @@ function run(binary, target) {
   assert(members.get(path.basename(binary)).equals(fs.readFileSync(binary)));
   assert(
     ![...members.keys()].some(
-      (n) => n.endsWith(".py") && n !== "bridge/securecrt_bridge.py",
+      (n) => n.endsWith(".py") && n !== "bridge/mcp-securecrt.py",
     ),
     "non-native Python leaked into bundle",
   );
   if (target.toLowerCase().includes("windows"))
-    for (const name of ["install.cmd", "initialize-only.cmd", "show-paths.cmd", "check-securecrt.cmd", "check-xshell.cmd"])
+    for (const name of ["mcp-securecrt.js","mcp-xshell.js","install.cmd", "initialize-only.cmd", "show-paths.cmd", "check-securecrt.cmd", "check-xshell.cmd",
+      "terminal-status.cmd", "check-update.cmd", "update.cmd", "install-and-start-xshell.cmd",
+      "install-and-start-securecrt.cmd", "start-securecrt.cmd", "start-xshell.cmd"])
       assert(members.has(name), "missing Windows user entry: " + name);
   if (target.toLowerCase().includes("windows"))
     assert(

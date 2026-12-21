@@ -22,8 +22,8 @@
    PATH、不绕过系统安全提示。说明 install 即使只用 Claude 也会写 Codex；
    Claude-only 应使用 init，将稳定路径的已校验二进制单独注册到 Claude。
    Claude Code 与 Desktop 是两套配置。所有入口使用二进制绝对路径、["serve"]
-   及同一绝对路径 SECURECRT_MCP_HOME。Windows 自定义目录时确认终端进程也继承
-   该变量；选脚本路径或只设置 MCP env 不足以生效。优先沿用已有/默认目录，
+   及同一绝对路径 SECURECRT_MCP_HOME。Windows 使用 paths 打印的已绑定入口。
+   独立 ZIP 脚本依赖终端环境，检查目录冲突。优先沿用已有或默认目录，
    不为切换目录破坏已登录终端。
 4. 用同一二进制/应用目录执行 doctor --offline；Xshell 另做后端离线检查。
    可用且已获准时，使用原生 UI 工具在空闲边界加载桥接；否则只暂停依赖步骤，
@@ -71,8 +71,8 @@ Set up https://github.com/seaworld008/securecrt-mcp for me.
    and a stable verified binary path, then register it in Claude. Claude Code
    and Desktop configurations are separate. Use the absolute binary with
    args ["serve"] and the same absolute SECURECRT_MCP_HOME everywhere.
-   For a Windows custom home, verify the terminal process inherited that
-   variable; selecting a script path or setting MCP env alone is insufficient.
+   Use the installed Windows entry bound to that home. A standalone ZIP
+   script depends on the terminal environment. Check for conflicting homes.
    Prefer the existing/default home rather than disrupting logged-in terminals.
 4. Run doctor --offline using that binary/home; for Xshell also use its
    backend offline check. Use available authorized native UI tools to load

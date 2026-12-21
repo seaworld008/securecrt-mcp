@@ -2,7 +2,7 @@
 
 [简体中文](installation.md) · [English](installation.en.md) · [文档地图](README.md) · [Agent 安装提示词](agent-setup.md#中文提示词) · [Codex](clients/codex.md) · [Claude](clients/claude.md)
 
-Windows 新用户优先阅读[从这里开始](../START-HERE.md)：0.5.8 包提供保留结果窗口的安装入口、路径查看与两个终端的独立检查入口。下面保留完整的来源、配置和升级说明。
+Windows 新用户优先阅读[从这里开始](../START-HERE.md)：0.6.0 包提供保留结果窗口的安装入口、路径查看与两个终端的独立检查入口。下面保留完整的来源、配置和升级说明。
 
 本页介绍**当前 main**，并不适用于每一个已发布的 ZIP。桌面桥接沿用终端已有登录；OpenSSH 是需要显式选择并另行授权的独立连接。
 
@@ -58,7 +58,7 @@ Get-FileHash -Algorithm SHA256 .\PACKAGE.zip
 
 默认应用目录在 Windows 为 `%USERPROFILE%\.securecrt-mcp`，在 macOS/Linux 为 `~/.securecrt-mcp`。可用 `SECURECRT_MCP_HOME` **绝对路径**覆盖默认值。初始化、桥接、诊断和每个 MCP 客户端必须使用同一目录。用 `paths` 获取实际路径，不猜测路径，也不公开配置秘密。
 
-**Windows 自定义目录注意事项：** 自包含启动器从**终端进程环境**读取 `SECURECRT_MCP_HOME`，不是从所选脚本所在文件夹读取。已运行的 SecureCRT/Xshell 不会继承后来修改的 PowerShell 环境变量，MCP 客户端的 env 也不会设置终端 env。已登录终端优先沿用已有/默认目录。使用自定义目录时，终端必须在启动时继承同一变量；退出或重启需要用户授权，不能丢弃现有 SSH 工作。若无法满足，暂停此步骤，不要悄悄初始化第二个目录。macOS 原生脚本则加载实际脚本文件旁的 `bridge.json`。
+**Windows 自定义目录** 请选择本机绝对路径，不要包含百分号。安装或初始化生成的固定入口已绑定应用目录，可以从此前已打开的终端加载。若终端中原有的 `SECURECRT_MCP_HOME` 与入口冲突，启动会停止。ZIP 根目录的独立脚本仍使用终端进程环境或默认目录。macOS 脚本从脚本文件旁加载 `bridge.json`。
 
 下面的示例需要先替换路径。`/absolute/path` 与 `C:\Tools` 只是占位符，不是指定安装位置。
 
@@ -95,14 +95,51 @@ $env:SECURECRT_MCP_HOME = "C:\Tools\securecrt-mcp-home"
 
 ## 3. 加载原生桥接
 
+### Windows 自动启动和多窗口
+
+Codex 用户可双击 `install-and-start-securecrt.cmd` 或 `install-and-start-xshell.cmd`。只改磁盘文件时使用 `install.cmd`。日常启动用 `start-securecrt.cmd` 或 `start-xshell.cmd`。这些入口不会替你输入远端命令。标准安装会尝试建立 Windows 开始菜单入口，企业策略禁止时直接用应用目录下的启动文件。
+
+| 现场情况 | 启动器的处理 |
+| --- | --- |
+| 程序未运行 | 从运行进程、App Paths、卸载登记、常用目录、固定磁盘下的有限便携目录和应用快捷方式查找。单个已核验程序可直接启动。多个候选、未签名便携版需要明确选择。 |
+| 同一进程新增或关闭 Tab | 通过 `connector_list` 刷新。进程内只需一个桥接。关闭后重新打开的同名目标必须重新发现和绑定。 |
+| 新增独立进程 | 再次点击启动入口。按窗口标题、PID、版本选择，输入 `1,3` 可选择多个，`ALL` 代表已核实列表中所有目标都空闲。 |
+| 一部分已运行 | 复用已匹配的实例，仅为所选缺少桥接的窗口加载。遇到旧版、无响应或重复代际时停止接管，保留原终端。 |
+| 存在登录、MFA、安全确认、未知对话框或权限不同 | 不代点、不发送按键。先完成必要的本地操作，检查在线状态，再决定是否使用原生菜单。 |
+
+看到“管理员窗口”时，先确认进程、空闲状态和当前脚本。若没有运行中的桥接，在该终端菜单中运行状态页显示的已校验入口。无需退出已登录的 SSH。启动器只查询进程权限，不申请提权，也不会另开窗口替代所选进程。开始菜单快捷方式使用 Unicode 路径，并在写入后回读核对。若系统策略禁止创建快捷方式，直接使用安装目录里的命令文件。
+
+`terminal-status.cmd` 显示终端版本、安装版本和每个进程的桥接状态。自动化可用以下命令。示例中的 PID 必须换为已明确授权的本机空闲实例。`--all` 只用于同一 Windows 会话中该后端的全部运行进程均获授权时。
+
+```powershell
+.\securecrt-mcp.exe terminals
+.\securecrt-mcp.exe start --backend securecrt --interactive
+.\securecrt-mcp.exe start --backend securecrt --pid 1234,5678 --confirmed-idle
+.\securecrt-mcp.exe start --backend xshell --all --confirmed-idle
+```
+
+无选择参数的 `start` 在存在在线桥接时直接报告这些实例。要补齐新增窗口，使用交互入口或指定 PID。锁按应用目录和后端隔离。正常停止仍按单个桥接实例处理。PID 用来选择进程，`instance` 标识一次加载的代际，`target` 标识发现的会话，`connector_open` 返回的 `session_id` 才可执行。一个实例探测超时仍会返回其他可用实例，检查 `securecrt_discovery.errors` 和 `xshell_discovery.errors`。不根据同名、旧序号或仅剩一个窗口自动改投。
+
+Windows 新建 SecureCRT 窗口使用厂商的 [脚本启动参数](https://www.vandyke.com/support/tips/scripting/scripting_essentials.pdf)。Xshell 依据[厂商菜单流程](https://www.netsarang.com/docs/Xshell8_manual.pdf)加载。已有窗口优先使用 Windows UI 自动化。自绘菜单完全不暴露菜单项时，从该程序本身的菜单资源匹配完整的“运行脚本”路径。文件选择器必须属于所选进程和窗口。不会改写厂商的最近脚本记录或会话登录设置。菜单不可用时用下表的手动入口。
+
+| 可选环境变量 | 作用 |
+| --- | --- |
+| `SECURECRT_MCP_SECURECRT_EXE`、`SECURECRT_MCP_XSHELL_EXE` | 明确选择已核验的终端程序绝对路径，也可用 `--executable` 指定。只使用可执行文件路径，不继承快捷方式参数。 |
+| `SECURECRT_MCP_SECURECRT_SCRIPTS`、`SECURECRT_MCP_XSHELL_SCRIPTS` | 发布一份同名入口到指定的绝对目录。再次安装和升级时保持同样设置。 |
+| `SECURECRT_MCP_SHORTCUTS` | 自定义开始菜单快捷方式目录。未设置时，自定义应用目录不写系统开始菜单。 |
+
+默认应用目录会检查 Documents、OneDrive Documents 下的 NetSarang 5 至 12 版数据目录。未发现时沿用第 8 版的标准路径。目录探测并不保证所有版本都通过原生 SDK 验收。Xshell 只使用可核验的当前会话及具名会话。SDK 无法保证区分外观、名称和端点完全相同且在两次采样间重连的标签。
+
+### 原生菜单入口
+
 | 后端 | 当前入口 | 用户运行依赖 |
 | --- | --- | --- |
-| Windows SecureCRT | `<app-home>\securecrt-mcp-securecrt.js` | SecureCRT + 系统 JScript；无需 Python、Node 或 Rust |
-| Windows Xshell | 检测到的 Xshell 标准 Scripts 目录；显式设置 `SECURECRT_MCP_HOME` 时为 `<app-home>\xshell-scripts\securecrt-mcp-xshell.js` | Xshell + 系统 JScript；无需 Python、Node 或 Rust |
-| macOS SecureCRT | `<app-home>/securecrt_bridge.py` | SecureCRT 能加载的 Python 引擎；仅使用标准库 |
+| Windows SecureCRT | `<app-home>\mcp-securecrt.js` | SecureCRT + 系统 JScript；无需 Python、Node 或 Rust |
+| Windows Xshell | 检测到的 Xshell 标准 Scripts 目录；显式设置 `SECURECRT_MCP_HOME` 时为 `<app-home>\xshell-scripts\mcp-xshell.js` | Xshell + 系统 JScript；无需 Python、Node 或 Rust |
+| macOS SecureCRT | `<app-home>/mcp-securecrt.py` | SecureCRT 能加载的 Python 引擎；仅使用标准库 |
 | 可选 OpenSSH | 无桌面脚本；显式选择 `openssh` 后端 | 系统 OpenSSH + 另行授权的连接 |
 
-使用初始化或 `paths` 打印的路径。Windows 当前包还可能带有自包含 `.js` 入口，可释放其配套 Rust 二进制；这与 `install` 写入 Codex 配置是不同步骤。
+Windows 托管入口校验并调用已安装的程序，启动时无需解码完整安装包。ZIP 根目录和 `init` 生成的独立入口保留内嵌程序。优先使用 `paths` 打印的入口。
 
 目标终端空闲且已获准加载桥接时，选择 **Script → Run**，加载打印出的入口。SecureCRT 每个进程只需一个脚本，覆盖其中已连接的 Tab。重复启动会保留原实例。当前 Windows 桥接正常停止使用 `stop-securecrt.cmd` / `stop-xshell.cmd`，先确认没有运行中或未决命令，再选择明确实例；输入 `0` 取消选择。正常停止保留 SSH 登录。旧桥接或 macOS 原生取消须回到最初启动脚本的 Tab，选择 **Script → Cancel**；取消不能证明远端工作已结束。Xshell 以实际原生发现/实例范围为准，不要假设覆盖所有窗口。
 
@@ -133,6 +170,12 @@ doctor --backend openssh
 <a id="upgrade"></a>
 
 ## 升级
+
+Windows 托管安装可运行 `check-update.cmd` 查询最新稳定版。`update.cmd` 显式联网，从本项目 GitHub Releases 下载 Windows x64 包，核对 GitHub 附件摘要和 `SHA256SUMS`，检查程序架构和版本后执行安装。`securecrt-mcp.exe update --verify-only` 仅下载校验，随后丢弃暂存程序。安装和普通启动不轮询 GitHub。校验失败、预发布版本或降级不会触发安装。摘要用于核对内容一致性，不能替代对发布者身份的核实。
+
+更新使用同目录临时文件替换，写入前校验 Codex 配置。同一应用目录内并发安装会排队，内容相同的文件跳过写入。正常异常返回时，按反序恢复本次已写文件。若文件又被人工编辑，则拒绝覆盖并报告需检查。进程被强杀、断电或多磁盘故障无法保证整个安装原子回滚，重新运行经过核验的包进行修复。已有托管程序发生版本变化时，保留 `previous` 下的上一个可执行文件及其 SHA-256。恢复前先检查旧任务和备份，优先重新安装已核验的匹配版本。新版安装器会拒绝直接降级。
+
+安装只部署新的脚本名称。已知旧发行包生成且字节一致的旧入口会在受管目录中移除，不创建兼容别名。遇到修改过的旧入口时会保留并提示。终端最近脚本记录由厂商维护，升级后首次请使用新名称。
 
 核验新二进制后，Codex 用户重新运行 `install`；仅用 Claude 的用户保留稳定二进制路径并运行 `upgrade`。`upgrade` 更新内嵌桥接入口，不写 Codex，也不替换单独安装的二进制。替换正在使用的二进制前先停止客户端。常规更新保留令牌和策略，不要使用 `init --force`。
 

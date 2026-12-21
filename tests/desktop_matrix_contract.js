@@ -151,13 +151,13 @@ async function compiledOverlap(binary) {
     // This fixture deliberately uses the Python/TCP contract. Windows init
     // normally writes a native JS entry; seed only this isolated fixture's
     // diagnostic path with the embedded Python source it claims to load.
-    fs.copyFileSync(path.join(ROOT, "bridge/securecrt_bridge.py"), path.join(f.home,
-      process.platform === "win32" ? "securecrt-mcp-securecrt.js" : "securecrt_bridge.py"));
+    fs.copyFileSync(path.join(ROOT, "bridge/mcp-securecrt.py"), path.join(f.home,
+      process.platform === "win32" ? "mcp-securecrt.js" : "mcp-securecrt.py"));
     const previous = process.env.SECURECRT_MCP_HOME;
     process.env.SECURECRT_MCP_HOME = f.home;
     try {
       const identity = await lifecycleAdapterIdentity(binary, "securecrt", "private-TCP-target");
-      assert.equal(identity.adapter_source, "bridge/securecrt_bridge.py");
+      assert.equal(identity.adapter_source, "bridge/mcp-securecrt.py");
       assert.equal(identity.adapter_sha256, hash(path.join(ROOT, identity.adapter_source)));
       assert.equal(f.bridge.sent.length, 0);
       const originalPing = f.bridge.method.bind(f.bridge);

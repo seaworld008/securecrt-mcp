@@ -1,4 +1,4 @@
-> 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `securecrt_bridge.py` 原生层，工具均为 JS/Rust。
+> 当前安装与平台入口见[一键安装](installation.md)。Windows 仅使用 `.js`；Mac 仅保留 `mcp-securecrt.py` 原生层，工具均为 JS/Rust。
 
 # Mac SecureCRT 真机验收提示词
 
@@ -18,7 +18,7 @@ docs/desktop-test-cases.md 和 Windows 脱敏验收回执（若仓库中提供�
 
 构建 cargo build --release --locked，执行 ./target/release/securecrt-mcp upgrade
 及 doctor --offline。保留原 Token、策略、登录连接，不 init --force，不新增
-旧版备份管理。Mac 入口是 ~/.securecrt-mcp/securecrt_bridge.py，不能运行
+旧版备份管理。Mac 入口是 ~/.securecrt-mcp/mcp-securecrt.py，不能运行
 Windows 的 .js。不要依据终端里的 python --version 猜测 SecureCRT 的引擎；
 必须读取运行中的桥接报告。优先用已经可用的引擎，缺少依赖先明确具体原因，
 不要盲目安装多套 Python 或改全局 PATH。

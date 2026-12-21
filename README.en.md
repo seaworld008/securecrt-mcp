@@ -49,13 +49,14 @@ Desktop backends suit existing authenticated terminals; OpenSSH suits native str
 
 ### 1. Download and install
 
-Download the package for your system and architecture from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify its accompanying `SHA256SUMS`, and extract the entire archive to a stable directory. The current version is **0.5.8**. Keep the executable, bridge and documentation from the same version.
+Download the package for your system and architecture from [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest), verify its accompanying `SHA256SUMS`, and extract the entire archive to a stable directory. The current version is **0.6.0**. Keep the executable, bridge and documentation from the same version.
 
-Windows users can follow [Start here](START-HERE.en.md):
+Windows users can follow [Start here](START-HERE.en.md). The same installer handles first use, repair and repeated installation.
 
 | Client | Installation entry | Next step |
 | --- | --- | --- |
-| Codex | `install.cmd`, or the binary's `install` command | Additive Codex configuration, then load the terminal bridge and reload MCP |
+| Codex, setup and start | `install-and-start-securecrt.cmd` or `install-and-start-xshell.cmd` | Verify the selected window, sign in and reload MCP |
+| Codex, installation only | `install.cmd` or `install` | Use `start-securecrt.cmd` or `start-xshell.cmd` for daily launches |
 | Claude Code / Desktop, other MCP clients | `initialize-only.cmd`, or the binary's `init` command | Register the absolute executable path, `serve` argument and application home as documented for your client |
 
 `install` copies the executable into a private user directory and updates Codex's `securecrt` entry, preserving other settings and existing approvals, tool restrictions, tokens and policy. `init` initializes this tool only. Other clients connect over stdio. See [Codex](docs/clients/codex.en.md), [Claude Code / Desktop](docs/clients/claude.en.md) and [installation and upgrade](docs/installation.en.md).
@@ -64,13 +65,15 @@ The default application home is `%USERPROFILE%\.securecrt-mcp` on Windows or `~/
 
 ### 2. Load the terminal bridge
 
-Log into your server in the terminal. Once the authorized test tab is idle, use the terminal's menu to load the entry shown by `paths`:
+Windows launchers select processes and reuse healthy bridges. Refresh `connector_list` after adding tabs. Run the launcher again to include new processes. Choose window numbers or use `ALL` only when all listed windows are authorized and idle. `terminal-status.cmd` shows detected applications, live PIDs and versions.
+
+For manual loading, verify an idle target and select the new entry shown by `paths` through the terminal menu.
 
 | Platform / backend | Menu | Bridge entry |
 | --- | --- | --- |
-| Windows / SecureCRT | Script → Run | `securecrt-mcp-securecrt.js` |
-| Windows / Xshell | Tools → Script → Run Script | `securecrt-mcp-xshell.js` |
-| macOS / SecureCRT | Script → Run | `securecrt_bridge.py` |
+| Windows / SecureCRT | Script → Run | `mcp-securecrt.js` |
+| Windows / Xshell | Tools → Script → Run Script | `mcp-xshell.js` |
+| macOS / SecureCRT | Script → Run | `mcp-securecrt.py` |
 
 Windows bundles include `show-paths.cmd` for actual paths. Load the script inside the terminal rather than double-clicking `.js` in a file manager. SecureCRT needs one script per process; Xshell coverage follows actual discovery. Keep the terminal and bridge running, then reload your AI client's MCP connection. The client starts `serve`, so a separate server window is usually unnecessary. Skip this step for OpenSSH.
 
@@ -158,9 +161,9 @@ SecureCRT's default `ReadString` path still has concurrency constraints when lon
 
 ## Stop, upgrade and troubleshoot
 
-Windows **0.5.8** bridges support normal stop. Confirm there are no active or unresolved commands, open `stop-securecrt.cmd` or `stop-xshell.cmd`, select the intended instance and confirm; enter `0` to cancel. The bridge exits naturally while preserving SSH logins, avoiding SecureCRT's native forced-cancellation `Script Cancelled` notice. The CLI equivalent is `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`; use `--backend xshell` for Xshell.
+Windows **0.6.0** bridges support normal stop. Confirm there are no active or unresolved commands, open `stop-securecrt.cmd` or `stop-xshell.cmd`, select the intended instance and confirm; enter `0` to cancel. The bridge exits naturally while preserving SSH logins, avoiding SecureCRT's native forced-cancellation `Script Cancelled` notice. The CLI equivalent is `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`; use `--backend xshell` for Xshell.
 
-For upgrades, finish or inspect existing work, normally stop the bridge and stop the MCP client, install the matching complete package, load the fixed terminal entry, then reload the client and check. Older bridges without normal stop need one idle cancellation through the native menu; in SecureCRT, return to the original launching tab. Updating files does not reload a running script. Ordinary upgrades retain tokens and policy; do not use `init --force`.
+For managed Windows installations, use `check-update.cmd` to query the stable release and `update.cmd` to download, verify and apply it. Offline, run `install.cmd` from a verified new bundle. Upgrades preserve approvals and tokens. Existing processes keep running. Once idle, stop the old bridges individually, load the new entries and reload the client. See [upgrade and recovery](docs/installation.en.md#upgrade).
 
 | Symptom | Next step |
 | --- | --- |

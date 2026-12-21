@@ -49,13 +49,14 @@ MCP 客户端通过一个长生命周期 Rust Engine 复用已认证的桌面终
 
 ### 1. 下载并安装
 
-从 [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest) 下载对应系统与架构的包，核对随附 `SHA256SUMS`，完整解压到稳定目录。当前版本为 **0.5.8**；二进制、桥接和文档应来自同一版本。
+从 [GitHub Releases](https://github.com/seaworld008/securecrt-mcp/releases/latest) 下载对应系统与架构的包，核对随附 `SHA256SUMS`，完整解压到稳定目录。当前版本为 **0.6.0**；二进制、桥接和文档应来自同一版本。
 
-Windows 用户可直接按[从这里开始](START-HERE.md)操作：
+Windows 用户先看[从这里开始](START-HERE.md)。同一个安装入口支持初装、修复和重复运行。
 
 | 使用方式 | 安装入口 | 下一步 |
 | --- | --- | --- |
-| Codex | `install.cmd`，或二进制的 `install` 命令 | 自动增量配置 Codex，随后加载终端桥接并重载 MCP |
+| Codex，安装并启动 | `install-and-start-securecrt.cmd` 或 `install-and-start-xshell.cmd` | 核对目标窗口，完成登录后重载 MCP |
+| Codex，只安装 | `install.cmd` 或 `install` 命令 | 日常使用 `start-securecrt.cmd` 或 `start-xshell.cmd` |
 | Claude Code / Desktop、其他 MCP 客户端 | `initialize-only.cmd`，或二进制的 `init` 命令 | 按客户端文档注册二进制绝对路径、`serve` 参数及应用目录 |
 
 `install` 将二进制安装到用户私有目录并更新 Codex 的 `securecrt` 条目，保留其他配置与已有审批、工具限制、令牌和策略。`init` 只初始化本工具。其他客户端通过 stdio 接入；详细配置见 [Codex](docs/clients/codex.md)、[Claude Code / Desktop](docs/clients/claude.md)和[安装与升级](docs/installation.md)。
@@ -64,13 +65,15 @@ Windows 用户可直接按[从这里开始](START-HERE.md)操作：
 
 ### 2. 加载终端桥接
 
-先在终端登录目标服务器，确认获准使用的测试 Tab 已空闲，再通过终端菜单加载 `paths` 显示的入口：
+Windows 启动器按进程选择窗口。已有桥接可直接复用。新增 Tab 后刷新 `connector_list`，新增独立进程后再点启动入口。多个窗口可以按序号选择，只有全部获准且空闲时才选择 `ALL`。用 `terminal-status.cmd` 查看程序路径、在线 PID 和版本。
+
+需要手动加载时，先确认目标标签空闲，再从终端菜单选择 `paths` 打印的新入口。
 
 | 平台 / 后端 | 菜单 | 桥接入口 |
 | --- | --- | --- |
-| Windows / SecureCRT | Script → Run | `securecrt-mcp-securecrt.js` |
-| Windows / Xshell | Tools → Script → Run Script | `securecrt-mcp-xshell.js` |
-| macOS / SecureCRT | Script → Run | `securecrt_bridge.py` |
+| Windows / SecureCRT | Script → Run | `mcp-securecrt.js` |
+| Windows / Xshell | Tools → Script → Run Script | `mcp-xshell.js` |
+| macOS / SecureCRT | Script → Run | `mcp-securecrt.py` |
 
 Windows 包内的 `show-paths.cmd` 可显示准确路径。脚本须在终端内部加载；不要在文件管理器中双击 `.js`。SecureCRT 每个进程加载一次；Xshell 以实际发现范围为准。保持终端和桥接运行，然后重载 AI 客户端的 MCP 连接。客户端负责启动 `serve`，通常无需另开服务窗口。OpenSSH 后端跳过这一步。
 
@@ -158,9 +161,9 @@ SecureCRT 默认 `ReadString` 路径在同一原生线程上混合长输出与�
 
 ## 停止、升级与排障
 
-Windows **0.5.8** 桥接支持正常停止。确认无运行中或结果未明的命令后，打开 `stop-securecrt.cmd` 或 `stop-xshell.cmd`，选择明确实例并确认；输入 `0` 可取消。桥接自然退出并保留 SSH 登录，可避免 SecureCRT 原生强制取消的 `Script Cancelled` 提示。命令行等价入口为 `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`；Xshell 使用 `--backend xshell`。
+Windows **0.6.0** 桥接支持正常停止。确认无运行中或结果未明的命令后，打开 `stop-securecrt.cmd` 或 `stop-xshell.cmd`，选择明确实例并确认；输入 `0` 可取消。桥接自然退出并保留 SSH 登录，可避免 SecureCRT 原生强制取消的 `Script Cancelled` 提示。命令行等价入口为 `securecrt-mcp stop-native-host --backend securecrt --choose --confirmed-idle`；Xshell 使用 `--backend xshell`。
 
-升级时，先完成或核实已有任务，正常停止桥接并停止 MCP 客户端，安装同版本整包，再在终端加载固定入口、重载客户端并检查。旧桥接不支持正常停止时，须在空闲状态通过终端菜单取消一次；SecureCRT 回到最初启动脚本的 Tab 操作。仅更新磁盘文件不会重载脚本。常规升级保留令牌和策略，不使用 `init --force`。
+Windows 托管安装可用 `check-update.cmd` 查询正式版，用 `update.cmd` 下载、核验并升级。也可以离线运行已校验新包中的 `install.cmd`。升级保留原有审批和令牌。磁盘更新不会中断旧进程。确认空闲后，分别正常停止旧桥接、加载新入口并重载客户端。详见[升级与恢复](docs/installation.md#upgrade)。
 
 | 现象 | 下一步 |
 | --- | --- |

@@ -169,7 +169,7 @@ impl SecureCrtServer {
         let (securecrt, xshell, openssh) = tokio::join!(
             self.engine
                 .bridge
-                .probe_sessions(Duration::from_millis(250)),
+                .probe_sessions(self.engine.bridge.securecrt_discovery_budget()),
             async {
                 match &self.xshell {
                     Some(engine) => {
@@ -191,6 +191,9 @@ impl SecureCrtServer {
                 });
                 match securecrt {
                     Ok(value) => {
+                        if let Some(discovery)=value.get("discovery") {
+                            response["securecrt_discovery"]=discovery.clone();
+                        }
                         response["securecrt"] = json!(value["sessions"]
                             .as_array()
                             .cloned()
@@ -225,7 +228,7 @@ impl SecureCrtServer {
                         Err(error) => response["xshell_error"] = json!(error.to_string()),
                     }
                 } else {
-                    response["xshell_error"] = json!("Xshell bridge is not configured; run init and start securecrt-mcp-xshell.js inside Xshell");
+                    response["xshell_error"] = json!("Xshell bridge is not configured; run init and start mcp-xshell.js inside Xshell");
                 }
                 Ok(response)
             }
@@ -244,7 +247,7 @@ impl SecureCrtServer {
         if p.backend == crate::connector::ConnectorBackend::Xshell {
             let Some(xshell) = &self.xshell else {
                 return result(Err(anyhow::anyhow!(
-                    "Xshell bridge is not configured; run init and start securecrt-mcp-xshell.js inside Xshell"
+                    "Xshell bridge is not configured; run init and start mcp-xshell.js inside Xshell"
                 )));
             };
             if p.mode != crate::connector::ConnectorMode::Exec {
