@@ -15,7 +15,7 @@ Read root `AGENTS.md` → overview → contributing → this guide → relevant 
 | Native adapters | `bridge/`, `src/portable.rs`, `src/bridge.rs` | [Bridge protocol](bridge-protocol.md), [API compatibility](api-compatibility.md), Windows/portable and Mac adapter tests |
 | Policy and audit | `src/policy.rs`, `src/audit.rs`, `src/config.rs` | [Security model](security-model.md); rejection/uncertainty regressions |
 | Persistent local calling | `src/daemon.rs`, `src/local_cli.rs`, `clients/` | [Persistent terminals](persistent-terminal.md), [CLI clients](clients/command-line.md) |
-| Build, bundle and release | `Cargo.toml`, `scripts/package_release.js`, `scripts/portable_scripts.js`, `scripts/release_gate.js`, `.github/workflows/` | [Testing](testing.md), [release process](releases.md); actual workflows/gates control publication |
+| Build, bundle and release | `Cargo.toml`, `scripts/package_release.js`, `src/portable.rs`, `scripts/release_gate.js`, `.github/workflows/` | [Testing](testing.md), [release process](releases.md); actual workflows/gates control publication |
 | Documentation/support evidence | Root READMEs, `docs/`, `support/`, `scripts/validate_repository.js` | [Support matrix](support-matrix.md), [support policy](support-policy.md), [desktop acceptance](desktop-acceptance.md) |
 
 Check actual filenames before editing; modules may be reorganized. Historical `docs/acceptance/`, `docs/releases/`, `docs/plans/`, `docs/superpowers/` and benchmark reports document their own context, not current acceptance.
@@ -56,7 +56,7 @@ When UI is unavailable, state the exact platform/client, menu actions, chosen sc
 
 A task must authorize its own commit/push/PR/merge/tag/publication steps. Prepare reviewable changes and report checks before any external action; passing CI alone does not authorize release.
 
-Public v0.5.2 is tied to `3c3489ba267008af2e7bdcc09b0f890c56feb71b`; installation follows current main and records the actual checkout SHA with its matching CI result. These may share a version string while differing in capabilities. Do not replace old ZIPs or rewrite historical receipts.
+Record the actual checkout SHA and matching CI result. Windows packages now export the standalone entries offline. Test the archive and both generated scripts, including same-version changes to the executable. Do not replace old ZIPs or rewrite historical receipts.
 
 For a separately authorized release, inspect the actual release workflow, gate and request before taking action. The current workflow can enter through a `v*` tag or successful main CI, but publication is gated by an explicit release decision/request and the exact selected source. A main merge does not replace a published asset. Treat [release documentation](releases.md) as navigation and the workflow/gate as executable facts. Verify intended target builds, checksums, source, CI and actual desktop scope; do not imply that cross-compilation verifies a native UI.
 

@@ -20,11 +20,24 @@ shared/exclusive/observe apply to cooperating connector instances. Exclusive pre
 
 Raw input is explicitly opt-in. Raw fragments, REPL instructions and editor keys cannot be constrained by a whole-command filter. Operators enabling allow_raw_send accept this lower-level capability and must configure client approval appropriately.
 
+## Checked operations
+
+- `connector_doctor` probes only registrations, ping, installation identity and local process state. Its summaries exclude terminal text, paths, full native identifiers and user-supplied errors. `connector_list` and screen tools are intended for a trusted operator and can contain sensitive metadata.
+- `connector_verify_target` **does send input**. It requires explicit authorization and an inspected idle frame. Its shell claims and a caller-provided environment label are not authenticated host evidence. Native ownership checks cannot detect every manual change between samples. Strict input never falls back to an unchecked method.
+- Multi-target checks use a fixed set of commands, distinct selected attachments and one verification per target. Client approval covers all requested targets. A remote shell, PATH or executable can still misbehave.
+- Script parsing admits only fixed inspections and literal output, including after decoding literals. Local policy checks the source, decoded arguments and generated command. Script or transfer preflight events omit the source. Use the default redacted command audit. An explicitly enabled command-text audit may record generated commands, paths or inline content.
+- Files require a pre-existing private POSIX directory and an explicitly selected OpenSSH exec connection. The worker uses isolated Python, descriptor-relative no-follow opens, exclusive staging, readback, SHA-256 and atomic publication. Untrusted same-account processes, the destination shell and interpreter remain outside this boundary. Credential hints are incomplete. Never transfer secrets. A failed return after publication can leave a destination or staging file. See [recovery](operations.en.md).
+- PTY writes reject overlapping input and use the configured request deadline. Timeout, cancellation or partial failure can quarantine the stream. An OS writer may continue after the reply budget ends. Inspect before closing. Never attempt a second write, idle acknowledgement or speculative interruption on an incomplete frame.
+
 ## Transport and storage
 
-Bridge and optional daemon bind only127.0.0.1, use random local tokens and bounded UTF-8 NDJSON frames. Never forward these ports onto a LAN. Persistent connections require per-frame credentials/IDs/deadlines; failed exchanges are never replayed. Daemon identity files use private Unix permissions and inherited Windows user-profile ACLs; no custom Windows ACL guarantee is claimed. Same-user malware/token theft is outside the boundary.
+Bridge and optional daemon bind only 127.0.0.1, use random local tokens and bounded UTF-8 NDJSON frames. Never forward these ports onto a LAN. Persistent connections require per-frame credentials/IDs/deadlines; failed exchanges are never replayed. Daemon identity files use private Unix permissions and inherited Windows user-profile ACLs; no custom Windows ACL guarantee is claimed. Same-user malware/token theft is outside the boundary.
 
 Audit failure before sending rejects the dispatch. Terminal output and command arguments may contain secrets; command text audit is off by default. Output/ledger limits prevent unbounded retained caches, but native SecureCRT may allocate a large ReadString before Python can inspect it. Stream gaps are reported, not hidden as complete output. Avoid public log/diagnostic uploads containing secrets.
+
+### Transport references
+
+The upload frames use a quoted [POSIX here-document](https://manpages.ubuntu.com/manpages/jammy/man1/dash.1.html) with a terminator outside the standard Base64 alphabet. The worker uses Python's [isolated mode](https://docs.python.org/3.12/using/cmdline.html#cmdoption-I), skips site initialization, checks open directory descriptors and uses [same-filesystem replacement](https://docs.python.org/3.12/library/os.html#os.replace) only after an explicit overwrite decision. These mechanisms cannot authenticate the remote machine or protect secrets from the account running the process.
 
 ## Recovery
 

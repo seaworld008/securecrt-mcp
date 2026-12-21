@@ -4,7 +4,9 @@ const fs = require("node:fs"),
   path = require("node:path"),
   { spawn } = require("node:child_process"),
   { assert, hash } = require("./node_harness"),
-  { manifest } = require("../scripts/package_release");
+  { zip, unzip } = require("../scripts/zip"),
+  { manifest } = require("../scripts/package_release"),
+  { windowsScripts } = require("../scripts/portable_scripts");
 
 async function run(binary) {
   if (process.platform !== "win32") {
@@ -12,16 +14,19 @@ async function run(binary) {
     return;
   }
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-bundle-")),
-    bundle = path.join(sandbox, "新用户 package with spaces"),
+    bundle = path.join(sandbox, "新用户 & package (spaces)!"),
     app = path.join(sandbox, "application"),
     codex = path.join(sandbox, "codex"),
     env = { ...process.env, USERPROFILE: path.join(sandbox, "profile"),
       CODEX_HOME: codex, SECURECRT_MCP_HOME: app };
-  function launch(name, selectedEnv = env) {
+  function launch(name, selectedEnv = env, input = "") {
     return new Promise((resolve, reject) => {
+      const file = name === "Start.cmd" ? name : path.join("tools", name);
       const child = spawn(process.env.ComSpec || "cmd.exe",
-        ["/d", "/s", "/c", `""${path.join(bundle, name)}" <NUL"`],
+        ["/d", "/s", "/c", `""${path.join(bundle, file)}""`],
         { env: selectedEnv, windowsHide: true, windowsVerbatimArguments: true });
+      child.stdin.on("error", e => { if(e.code !== "EPIPE") reject(e); });
+      child.stdin.end(input);
       let stdout = "", stderr = "";
       child.stdout.on("data", b => stdout += b);
       child.stderr.on("data", b => stderr += b);
@@ -32,15 +37,38 @@ async function run(binary) {
   }
   try {
     fs.mkdirSync(bundle);
-    // Use the actual bundle manifest, without installing into the operator's home.
-    for (const e of manifest(path.resolve(binary), "validation-windows")) {
-      if (e.name.endsWith(".cmd") || e.name === "securecrt-mcp.exe")
-        fs.writeFileSync(path.join(bundle, e.name), e.data);
+    // Exercise the same bytes a user extracts, with no pre-existing home.
+    const members = unzip(zip(manifest(path.resolve(binary), "validation-windows")));
+    for (const [name, data] of members) {
+      const dest = path.join(bundle, name);
+      assert(dest.startsWith(bundle + path.sep));
+      fs.mkdirSync(path.dirname(dest), {recursive:true});
+      fs.writeFileSync(dest, data, {flag:"wx"});
     }
+    let r = await launch("Start.cmd", env, "0");
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert(r.stdout.includes("初次使用") && r.stdout.includes("SecureCRT MCP"));
+    await launch("Start.cmd"); // EOF cannot choose any option.
+    assert(!fs.existsSync(app) && !fs.existsSync(codex));
+    r = await launch("Start.cmd", env, "8");
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const portable = path.join(bundle, "portable");
+    const previous = windowsScripts(path.resolve(__dirname, ".."), binary);
+    for (const [name, data] of Object.entries(previous))
+      assert(fs.readFileSync(path.join(portable, name)).equals(data), "portable bytes changed: " + name);
+    const custom = path.join(portable, "mcp-xshell.js");
+    const mtime = fs.statSync(custom).mtimeMs;
+    assert.equal((await launch("export-portable.cmd")).code, 0);
+    assert.equal(fs.statSync(custom).mtimeMs, mtime);
+    fs.writeFileSync(custom, "manual edit");
+    assert.notEqual((await launch("export-portable.cmd")).code, 0);
+    assert.equal(fs.readFileSync(custom, "utf8"), "manual edit");
+    assert(!fs.existsSync(app) && !fs.existsSync(codex));
+    console.log("PASS: extracted menu, cancel/EOF, offline export equals portable scripts, no clobber or configuration");
     fs.mkdirSync(codex);
     const config = path.join(codex, "config.toml");
     fs.writeFileSync(config, '# preserve comment\n[mcp_servers.other]\ncommand = "keep"\n');
-    let r = await launch("install.cmd");
+    r = await launch("Start.cmd", env, "3");
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert(r.stdout.includes("Local installation checked"));
     assert(fs.existsSync(path.join(app, "bin/securecrt-mcp.exe")));
@@ -63,7 +91,7 @@ async function run(binary) {
       assert(!r.stdout.includes("runtime check passed."));
     }
     const otherCodex = path.join(sandbox, "no-codex"), otherApp = path.join(sandbox, "other-app");
-    r = await launch("initialize-only.cmd", {...env, CODEX_HOME: otherCodex, SECURECRT_MCP_HOME: otherApp});
+    r = await launch("Start.cmd", {...env, CODEX_HOME: otherCodex, SECURECRT_MCP_HOME: otherApp}, "4");
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert(!fs.existsSync(otherCodex), "init-only must not configure Codex");
     assert(fs.existsSync(path.join(otherApp, "config.toml")));

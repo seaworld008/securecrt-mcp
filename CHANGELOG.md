@@ -2,6 +2,18 @@
 
 # Changelog
 
+## [0.7.0] - 2026-12-21
+
+[Install and migrate](docs/releases/0.7.0.md) · [Project site](https://seaworld008.github.io/securecrt-mcp/)
+
+- Open `Start.cmd` on Windows. Direct launchers move to `tools/`. Export self-contained portable scripts offline, on demand. The user ZIP contains one executable, the current guides, client helpers and notices. Linux uses `install.sh`, macOS uses `install.command`.
+
+- Add [per-instance diagnostics, checked POSIX dispatch and constrained multi-target inspections](docs/operations.en.md). Match the original native attachment, installed source and a fresh one-use post-probe frame. Keep Xshell name selection explicit and reject unsupported strict dispatch.
+- Add restricted inline scripts and explicit private OpenSSH text uploads and downloads. **JS helper migration required.** The helper now requires a bound MCP client and one approved upload. Raw shell callbacks and caller-controlled chunks are disabled.
+- Preserve pending and unresolved work through cancellation, reply loss, retention pressure and partially written input. Expose numeric limits, byte cursors, expiry reasons, transfer evidence and OpenSSH batch status.
+- Bind recovery to the original stopped Windows generation. Migrate recognized stop launchers during locked upgrades. Keep custom launchers and existing client approvals intact. Prompt-mode example configuration no longer emits automatic per-tool approvals.
+- Reduce Windows IPC waits during short captures and avoid repeated copying of long native strings. Keep the original completion, cleanup and no-replay requirements. Add isolation, load, clock and long-duration controllers. Bridge protocol 2 remains in use.
+
 ## [0.6.0] - 2026-12-21
 
 [Upgrade and compatibility notes](docs/releases/0.6.0.md) · [Windows measurements](docs/acceptance/windows-lifecycle-0.6.0.md)

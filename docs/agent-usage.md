@@ -8,6 +8,8 @@
 
 ## 输入前先发现并绑定
 
+从 0.7.0 起，先用 `connector_doctor` 的空参数 `{}` 分清运行进程、实际加载的桥接、安装摘要与心跳。发现、心跳和读屏不发送身份命令。公开的 `connector_open` 不接受 `observe`。经过跳板、切换用户或重连后，不靠标题、代理地址或原提示符判断身份。见[严格核验、批量巡检与超时恢复](operations.md)。
+
 `connector_list` 发现实际目标，但不授予执行权限。核对后端、标题和**明确获准的测试目标**。尚未确认空闲状态时，通过原生 UI 或观察附件检查原终端。不要凭标题推断空闲，也不要把所有已连接 Tab 当作测试环境。
 
 SecureCRT 和 Xshell 的发现结果带有 `handle_kind=discovery` 和 `requires_open=true`。将 `target` 传给 `connector_open`。列表中的旧 `id` 和 `session_id` 是发现标识的兼容字段。执行与批处理需要 `connector_open` 返回的 `handle_kind=attachment` 对应的 `session_id`。直接拿发现 ID 执行会在发送前返回 `attachment_required`。
@@ -104,9 +106,26 @@ Windows 可通过上述显式选项请求同一已登录终端的原生日志捕
 
 临时日志会把命令回显和输出写到本地私有 IPC 实例目录，单次最多读取 16 MiB；不要对含密码或其他秘密的命令开启。正常结束、超时及 watchdog 会关闭日志并恢复脚本的日志路径偏好/屏幕设置，Rust 读取最终刷新后清理自己的文件。操作系统/终端进程强杀或主机跳过脚本清理时仍可能残留文件或日志状态；重载必须先确认原测试终端空闲并检查日志状态。不会保存会话配置，也不会读取/停止用户已开启的日志。Xshell 的 SDK 查询值记录最后实际日志文件名，关闭后可能仍显示本次文件名；这与脚本路径偏好和持久配置不同，不会为了恢复查询值重新开启用户日志。编码错误会替换并明确报告可能不完整。Xshell 要求终端处于 UTF-8 模式，保留日志格式设置；时间戳等前缀如果改变标记行，可能无法确认完成。屏幕回退路径在锚点滚出缓冲后报告不确定，不清空历史或重试。
 
-可选 [脚本传输辅助模块](../clients/script_transport.js) 在已有附件上执行有界分块命令：规范 UTF-8/LF、受限 0600 暂存、SHA-256 校验后同目录原子替换，最多 1 MiB。调用者明确选择目标路径并允许覆盖；上传完成不等于执行完成。不上传密码；审计应保持默认 `include_command_text=false`。Base64 分块仍有终端回显，不能宣称它是隐蔽传输。遇到不确定结果立即停止，不自动重新上传或发送清理命令；按返回的 staging_path 检查和清理。
+脚本执行使用 `connector_exec_script`。文件交换只支持已授权的 OpenSSH `exec` 连接。远端要求 POSIX shell、Python 3 和预先建好的私有目录。参阅[格式、上限、权限和完整性检查](operations.md)。保留默认 `include_command_text=false`，不得传递凭据。
 
-目标 shell 需要 `base64`，摘要使用 `sha256sum` 或 `shasum -a 256`；兼容 GNU/Linux 与 macOS 的文件权限命令。校验从标准输入读取文件，不依赖带反斜杠文件名的摘要输出格式。
+**JS 迁移**。[上传辅助模块](../clients/script_transport.js) 的第一个参数改为提供 `tool(name, params)` 的 MCP 客户端，在异步函数中只调用一次 `connector_upload`。`tool` 应返回解包后的结构化回执。旧 `execute(command)` 回调和 `chunk_bytes` 选项会被拒绝。
+
+```js
+const { uploadScript } = require("./clients/script_transport");
+const receipt = await uploadScript(
+  client, "uname -s\r\n", "/approved/.securecrt-mcp-transfer/inspect.sh",
+  {
+    session_id: "openssh/BOUND_SESSION",
+    expected_destination: "APPROVED_ALIAS",
+    operation_id: "upload-001",
+    confirmed_transfer: true,
+    overwrite: false,
+    timeout_ms: 10000
+  }
+);
+```
+
+`receipt.uploaded=true` 只说明上传已核验。执行需另行授权。结果不明时按原操作 ID 查询，私下核对所选目录和 `staging_name`，不要发第二次上传或清理命令。
 
 后台任务应重定向整个启动组合，例如：
 

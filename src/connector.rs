@@ -31,7 +31,9 @@ use tokio::{
 use uuid::Uuid;
 
 mod exec;
+mod input;
 mod security;
+pub(crate) mod transfer;
 use exec::run_exec;
 
 const MAX_OUTPUT: usize = 1_048_576;
@@ -62,6 +64,7 @@ pub struct ConnectorOpenParams {
     /// Desktop: use the exact target returned by connector_list. OpenSSH: SSH alias or destination. Never a tab index.
     pub target: String,
     pub config_path: Option<String>,
+    /// Use exec for a desktop tab. pty is OpenSSH only. observe is not a public open mode.
     pub mode: ConnectorMode,
     pub rows: Option<u16>,
     pub cols: Option<u16>,
@@ -136,13 +139,18 @@ pub struct ConnectorExecParams {
     /// Use session_id returned by connector_open, not a desktop discovery target.
     pub session_id: String,
     pub command: String,
+    /// Optional one-use identity and screen check from connector_verify_target. Requires POSIX SecureCRT.
+    pub expected_target: Option<crate::execution::target::ExpectedTarget>,
     /// Screen-backed capture mode. OpenSSH exec always uses its marker mode.
     pub mode: Option<CaptureMode>,
     pub expected_prompt: Option<String>,
     pub wait_for: Option<String>,
     pub operation_id: Option<String>,
+    /// Execution deadline in ms. See connector_doctor for effective backend limits.
     pub timeout_ms: Option<u64>,
+    /// Response wait, 0..60000 ms. Short waits leave the original job running.
     pub wait_ms: Option<u64>,
+    /// First page, 4..65536 bytes. Continue with connector_read and next_cursor.
     pub max_bytes: Option<usize>,
     /// Opt-in Windows SecureCRT/Xshell POSIX acceleration. A private temporary log
     /// contains command echo and output; existing session logging is preserved.
@@ -248,7 +256,7 @@ impl RingBuffer {
 }
 
 struct PtyTransport {
-    writer: Arc<StdMutex<Box<dyn Write + Send>>>,
+    input: Arc<input::PtyInput>,
     master: Arc<StdMutex<Box<dyn MasterPty + Send>>>,
     child: Arc<StdMutex<Box<dyn portable_pty::Child + Send>>>,
     buffer: Arc<StdMutex<RingBuffer>>,
@@ -261,6 +269,9 @@ struct ExecTransport {
     child: Mutex<Child>,
     command_lock: Mutex<()>,
     unresolved: AtomicBool,
+    // A partial write may leave a parser inside a quote or a data frame.
+    // Operator acknowledgement cannot make that byte stream safe to reuse.
+    write_pending: AtomicBool,
 }
 
 enum SessionTransport {
@@ -279,6 +290,8 @@ struct Session {
 struct CommandRecord {
     session_id: String,
     operation_id: String,
+    idle_acknowledged: bool,
+    session_closed: bool,
     state: String,
     sent: Option<bool>,
     output: Vec<u8>,
@@ -292,6 +305,14 @@ struct CommandRecord {
     first_byte_us: Option<u64>,
     native_read_count: u64,
     output_bytes: usize,
+    transfer: Option<Value>,
+    script: Option<crate::script::Receipt>,
+}
+
+impl CommandRecord {
+    fn requires_idle_ack(&self) -> bool {
+        self.state == "unknown" && !self.idle_acknowledged && !self.session_closed
+    }
 }
 
 struct ExecOutcome {
@@ -306,21 +327,63 @@ struct ExecOutcome {
     native_read_count: u64,
 }
 
+// Results are bounded by 128 batches, 20 children, and 1024 bytes per
+// child's first page. Never hold the synchronous guard across an await.
+type BatchLedger = Arc<StdMutex<HashMap<String, (String, Value)>>>;
+struct PendingBatch {
+    ledger: BatchLedger,
+    id: String,
+}
+
+impl PendingBatch {
+    fn update(&self, f: impl FnOnce(&mut Value)) {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, receipt)) = ledger.get_mut(&self.id) {
+            f(receipt);
+        }
+    }
+}
+impl Drop for PendingBatch {
+    fn drop(&mut self) {
+        self.update(|receipt| {
+            if receipt["state"] == "running" {
+                receipt["state"] = json!("stopped");
+                receipt["action"] = json!("Caller disconnected. Look up pending_operation_id in this Engine before acting. No further children will start.");
+            }
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct ConnectorManager {
     sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     commands: Arc<Mutex<HashMap<String, CommandRecord>>>,
     operations: Arc<Mutex<HashMap<String, (String, String)>>>,
+    batches: BatchLedger,
+    closing: Arc<AtomicBool>,
+    input_timeout: Duration,
     guard: security::DispatchGuard,
+    changed: Arc<Notify>,
 }
 
 impl ConnectorManager {
+    pub fn with_input_timeout(mut self, ms: u64) -> Self {
+        self.input_timeout = Duration::from_millis(ms);
+        self
+    }
+
     pub fn new(policy: crate::policy::PolicyEngine, audit: crate::audit::AuditLog) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             commands: Arc::new(Mutex::new(HashMap::new())),
             operations: Arc::new(Mutex::new(HashMap::new())),
+            batches: Arc::default(),
+            closing: Arc::default(),
+            input_timeout: Duration::from_millis(
+                crate::config::BridgeConfig::default().request_timeout_ms,
+            ),
             guard: security::DispatchGuard::new(policy, audit),
+            changed: Arc::new(Notify::new()),
         }
     }
 
@@ -337,7 +400,7 @@ impl ConnectorManager {
                 "capabilities": if session.mode == ConnectorMode::Pty {
                     json!(["stream", "pty", "resize", "interrupt", "screen_read"])
                 } else {
-                    json!(["exec", "batch", "interrupt", "acknowledge"])
+                    json!(["exec", "batch", "batch_status", "exec_script", "upload", "download", "interrupt", "acknowledge"])
                 },
             }));
         }
@@ -393,18 +456,63 @@ impl ConnectorManager {
             "capabilities": if p.mode == ConnectorMode::Pty {
                 json!(["stream", "pty", "resize", "interrupt", "screen_read"])
             } else {
-                json!(["exec", "batch", "interrupt", "acknowledge"])
+                json!(["exec", "batch", "batch_status", "exec_script", "upload", "download", "interrupt", "acknowledge"])
             },
         }))
     }
 
+    pub(crate) async fn require_destination(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            session_id.starts_with("openssh/"),
+            "unsupported_capability: requires an explicit OpenSSH exec session"
+        );
+        let session = self.session(session_id).await?;
+        ensure!(
+            session.mode == ConnectorMode::Exec,
+            "unsupported_capability: a PTY cannot provide a reliable data channel"
+        );
+        ensure!(
+            expected == Some(session.target.as_str()),
+            "target_changed: expected_destination must match the original OpenSSH alias"
+        );
+        Ok(())
+    }
+
     pub async fn exec(&self, p: ConnectorExecParams) -> Result<Value> {
+        self.dispatch(p, None, None).await
+    }
+    pub(crate) async fn exec_script(
+        &self,
+        p: ConnectorExecParams,
+        receipt: crate::script::Receipt,
+    ) -> Result<Value> {
+        self.dispatch(p, None, Some(receipt)).await
+    }
+
+    async fn dispatch(
+        &self,
+        p: ConnectorExecParams,
+        transfer: Option<transfer::Plan>,
+        script: Option<crate::script::Receipt>,
+    ) -> Result<Value> {
         Self::require_open(&p.session_id)?;
+        ensure!(
+            p.expected_target.is_none(),
+            "unsupported_capability: strict screen target unavailable for OpenSSH"
+        );
         validate_command(&p.command)?;
         let max = p.max_bytes.unwrap_or(16_384);
-        ensure!((4..=MAX_PAGE).contains(&max), "invalid max_bytes");
+        let op = p.operation_id.as_deref();
+        crate::fault::check("max_bytes", max as u64, 4, MAX_PAGE as u64, "bytes", op)?;
         let timeout_ms = p.timeout_ms.unwrap_or(30_000);
-        ensure!((100..=600_000).contains(&timeout_ms), "invalid timeout_ms");
+        crate::fault::check("timeout_ms", timeout_ms, 100, 600_000, "ms", op)?;
+        if let Some(wait) = p.wait_ms {
+            crate::fault::check("wait_ms", wait, 0, 60000, "ms", op)?;
+        }
         let operation_id = p.operation_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         ensure!(
             !operation_id.is_empty()
@@ -417,6 +525,8 @@ impl ConnectorManager {
         let fingerprint = sha256_hex(serde_json::to_vec(&json!([
             p.session_id,
             p.command,
+            transfer.is_some(),
+            script,
             timeout_ms
         ]))?);
         let command_id = Uuid::new_v4().to_string();
@@ -429,7 +539,7 @@ impl ConnectorManager {
                 );
                 let old = old.clone();
                 drop(operations);
-                return self.command_status(&old).await;
+                return self.wait_receipt(&old, p.wait_ms, max).await;
             }
             ensure!(
                 operations.len() < MAX_OPERATIONS,
@@ -450,44 +560,132 @@ impl ConnectorManager {
             self.guard
                 .command(&p.session_id, &command_id, &p.command)
                 .await?;
-            operations.insert(operation_id.clone(), (command_id.clone(), fingerprint));
-            transport.clone()
-        };
-        let created = Instant::now();
-        let outcome = run_exec(&transport, &p.command, timeout_ms).await;
-        let output_bytes = outcome.output.len();
-        let record = CommandRecord {
-            session_id: p.session_id,
-            operation_id,
-            state: outcome.state.into(),
-            sent: outcome.sent,
-            output: outcome.output,
-            output_start: 0,
-            exit_code: outcome.exit_code,
-            truncated: outcome.truncated,
-            reason: outcome.reason,
-            created,
-            finished: Some(Instant::now()),
-            queue_wait_us: outcome.queue_wait_us,
-            first_byte_us: outcome.first_byte_us,
-            native_read_count: outcome.native_read_count,
-            output_bytes,
-        };
-        let mut value = command_value(&command_id, &record);
-        value["output"] = command_page(&command_id, &record, 0, max)?;
-        let mut commands = self.commands.lock().await;
-        if commands.len() >= MAX_COMMANDS {
-            if let Some(oldest) = commands
-                .iter()
-                .min_by_key(|(_, record)| record.finished.unwrap_or(record.created))
-                .map(|(id, _)| id.clone())
-            {
+            // A close or an uncertain completion may have raced the audit.
+            // Use the same lock order as close/metrics through reservation.
+            let sessions = self.sessions.lock().await;
+            ensure!(
+                sessions.contains_key(&p.session_id),
+                "unknown connector session: closed before dispatch; nothing sent"
+            );
+            let mut commands = self.commands.lock().await;
+            ensure!(
+                !self.closing.load(Ordering::Acquire),
+                "client disconnected before dispatch; nothing sent"
+            );
+            ensure!(
+                !commands
+                    .values()
+                    .any(|record| record.session_id == p.session_id
+                        && (record.finished.is_none() || record.requires_idle_ack())),
+                "busy: active or unresolved command on this SSH session"
+            );
+            if commands.len() >= MAX_COMMANDS {
+                let oldest = commands
+                    .iter()
+                    .filter(|(_, r)| !r.requires_idle_ack())
+                    .filter_map(|(id, r)| r.finished.map(|time| (id, time)))
+                    .min_by_key(|(_, time)| *time)
+                    .context("job cache full; inspect active or unresolved operations")?
+                    .0
+                    .clone();
                 commands.remove(&oldest);
             }
+            operations.insert(operation_id.clone(), (command_id.clone(), fingerprint));
+            // Register before the first possible write. Cancellation of a caller
+            // cannot erase the only evidence of a pending or completed send.
+            commands.insert(
+                command_id.clone(),
+                CommandRecord {
+                    session_id: p.session_id,
+                    operation_id,
+                    idle_acknowledged: false,
+                    session_closed: false,
+                    state: "running".into(),
+                    sent: None,
+                    output: vec![],
+                    output_start: 0,
+                    exit_code: None,
+                    truncated: false,
+                    reason: "dispatch pending".into(),
+                    created: Instant::now(),
+                    finished: None,
+                    queue_wait_us: 0,
+                    first_byte_us: None,
+                    native_read_count: 0,
+                    output_bytes: 0,
+                    transfer: transfer.as_ref().map(transfer::Plan::pending),
+                    script,
+                },
+            );
+            transport.clone()
+        };
+        let manager = self.clone();
+        let id = command_id.clone();
+        tokio::spawn(async move {
+            let mut outcome = if manager.closing.load(Ordering::Acquire) {
+                ExecOutcome {
+                    state: "rejected",
+                    sent: Some(false),
+                    output: vec![],
+                    exit_code: None,
+                    truncated: false,
+                    reason: "client disconnected before dispatch; nothing sent".into(),
+                    queue_wait_us: 0,
+                    first_byte_us: None,
+                    native_read_count: 0,
+                }
+            } else if let Some(plan) = transfer.as_ref() {
+                // Only the typed transfer planner can supply a framed stdin
+                // body. The plaintext, destination and exact command header
+                // have all passed the normal policy and before-send audit.
+                run_exec(&transport, &plan.frame(&p.command), timeout_ms).await
+            } else {
+                run_exec(&transport, &p.command, timeout_ms).await
+            };
+            let receipt = transfer.map(|plan| plan.finish(&mut outcome));
+            if let Some(record) = manager.commands.lock().await.get_mut(&id) {
+                record.state = outcome.state.into();
+                record.sent = outcome.sent;
+                record.output_bytes = outcome.output.len();
+                record.output = outcome.output;
+                record.exit_code = outcome.exit_code;
+                record.truncated = outcome.truncated;
+                record.reason = outcome.reason;
+                record.finished = Some(Instant::now());
+                record.queue_wait_us = outcome.queue_wait_us;
+                record.first_byte_us = outcome.first_byte_us;
+                record.native_read_count = outcome.native_read_count;
+                record.transfer = receipt;
+            }
+            manager.changed.notify_waiters();
+        });
+        self.wait_receipt(&command_id, p.wait_ms, max).await
+    }
+
+    async fn wait_receipt(&self, id: &str, wait: Option<u64>, max: usize) -> Result<Value> {
+        let until = wait.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let commands = self.commands.lock().await;
+            let record = commands
+                .get(id)
+                .context("unknown connector command_id; never replay")?;
+            if record.finished.is_some() || until.is_some_and(|t| tokio::time::Instant::now() >= t)
+            {
+                let mut value = command_value(id, record);
+                value["output"] = command_page(id, record, 0, max)?;
+                value["wait_budget_exhausted"] = json!(record.finished.is_none());
+                return Ok(value);
+            }
+            drop(commands);
+            if let Some(t) = until {
+                let _ = tokio::time::timeout_at(t, changed).await;
+            } else {
+                changed.await;
+            }
         }
-        commands.insert(command_id.clone(), record);
-        drop(commands);
-        Ok(value)
     }
 
     pub async fn batch(&self, p: ConnectorBatchParams) -> Result<Value> {
@@ -497,6 +695,18 @@ impl ConnectorManager {
             "batch needs 1..20 commands"
         );
         let on_error = p.on_error.as_deref().unwrap_or("stop");
+        ensure!(
+            p.commands.iter().map(String::len).sum::<usize>() <= 32768,
+            "batch input exceeds 32 KiB"
+        );
+        crate::fault::check(
+            "timeout_ms",
+            p.timeout_ms.unwrap_or(30_000),
+            100,
+            600_000,
+            "ms",
+            p.operation_id.as_deref(),
+        )?;
         ensure!(
             ["stop", "continue"].contains(&on_error),
             "on_error must be stop or continue"
@@ -514,21 +724,42 @@ impl ConnectorManager {
             .operation_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let mut results = Vec::with_capacity(p.commands.len());
+        ensure!(
+            crate::fault::identifier(&batch_id),
+            "invalid batch operation_id"
+        );
+        let fingerprint = sha256_hex(serde_json::to_vec(&p)?);
+        {
+            let mut ledger = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((hash, existing)) = ledger.get(&batch_id) {
+                ensure!(*hash == fingerprint, "operation_id conflict; nothing sent");
+                return Ok(existing.clone());
+            }
+            ensure!(
+                ledger.len() < 128,
+                "batch ledger full; inspect original receipts"
+            );
+            ledger.insert(batch_id.clone(), (fingerprint,json!({
+                "batch_id":batch_id,"results":[],"state":"running","automatic_retry":false,"automatic_replay":false
+            })));
+        }
+        let batch = PendingBatch {
+            ledger: self.batches.clone(),
+            id: batch_id.clone(),
+        };
         let mut state = "completed";
         for (index, command) in p.commands.into_iter().enumerate() {
-            let operation_id = p
-                .operation_id
-                .as_ref()
-                .map(|base| format!("batch-{}", sha256_hex(format!("{base}:{index}"))));
+            let child = format!("batch-{}", sha256_hex(format!("{batch_id}:{index}")));
+            batch.update(|v| v["pending_operation_id"] = json!(child));
             let result = match self
                 .exec(ConnectorExecParams {
                     session_id: p.session_id.clone(),
                     command,
+                    expected_target: None,
                     mode: None,
                     expected_prompt: None,
                     wait_for: None,
-                    operation_id,
+                    operation_id: Some(child),
                     timeout_ms: p.timeout_ms,
                     wait_ms: None,
                     max_bytes: Some(1024),
@@ -537,50 +768,130 @@ impl ConnectorManager {
                 .await
             {
                 Ok(result) => result,
-                Err(error) => {
-                    results.push(json!({"index":index,"result":crate::fault::details(&error)}));
-                    state = "stopped";
-                    break;
-                }
+                Err(error) => crate::fault::details(&error),
             };
             let unknown_or_failed =
                 result["state"] != "completed" || result["exit_code"].as_i64() != Some(0);
-            results.push(json!({"index": index, "result": result}));
+            batch.update(|v| {
+                v["results"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"index":index,"result":result}));
+                v["pending_operation_id"] = Value::Null;
+            });
             if unknown_or_failed && (result["state"] != "completed" || on_error == "stop") {
                 state = "stopped";
                 break;
             }
         }
-        Ok(json!({
-            "batch_id": batch_id,
-            "state": state,
-            "results": results,
-            "automatic_retry": false
-        }))
+        batch.update(|v| v["state"] = json!(state));
+        self.batch_status(&batch_id)
+    }
+
+    pub fn batch_status(&self, id: &str) -> Result<Value> {
+        self.batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|(_, v)| v.clone())
+            .context("unknown batch_id in this Engine")
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub async fn drain_until(&self, until: tokio::time::Instant) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self
+                .commands
+                .lock()
+                .await
+                .values()
+                .any(|record| record.finished.is_none())
+                || tokio::time::timeout_at(until, changed).await.is_err()
+            {
+                break;
+            }
+        }
     }
 
     pub async fn read(&self, p: ConnectorReadParams) -> Result<Value> {
         let max = p.max_bytes.unwrap_or(16_384);
-        ensure!((4..=MAX_PAGE).contains(&max), "invalid max_bytes");
+        crate::fault::check("max_bytes", max as u64, 4, MAX_PAGE as u64, "bytes", None)?;
         if let Some(wait_ms) = p.wait_ms {
-            ensure!(wait_ms <= 60_000, "invalid wait_ms");
+            crate::fault::check("wait_ms", wait_ms, 0, 60000, "ms", None)?;
         }
-        let result = self
-            .read_once(&p.command_id, p.cursor.unwrap_or(0), max)
-            .await?;
-        Ok(result)
+        let until = tokio::time::Instant::now() + Duration::from_millis(p.wait_ms.unwrap_or(0));
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let page = self
+                .read_once(&p.command_id, p.cursor.unwrap_or(0), max)
+                .await?;
+            if page["state"] != "running"
+                || page["retained_bytes"] != 0
+                || tokio::time::Instant::now() >= until
+            {
+                return Ok(page);
+            }
+            let _ = tokio::time::timeout_at(until, changed).await;
+        }
     }
 
     pub async fn status(&self, p: ConnectorSessionParams) -> Result<Value> {
         let session = self.session(&p.session_id).await?;
+        let (active, unresolved, reopen_required) = match &session.transport {
+            SessionTransport::Exec(t) => {
+                let active = self
+                    .commands
+                    .lock()
+                    .await
+                    .values()
+                    .any(|r| r.session_id == p.session_id && r.finished.is_none());
+                let unresolved = t.unresolved.load(Ordering::Acquire);
+                (
+                    active,
+                    unresolved,
+                    unresolved && t.write_pending.load(Ordering::Acquire),
+                )
+            }
+            SessionTransport::Pty(t) => {
+                let (active, unknown) = t.input.status();
+                (active, unknown, unknown)
+            }
+        };
         Ok(
-            json!({"session_id": session.id, "backend": "openssh", "target": session.target, "mode": session.mode}),
+            json!({"session_id": session.id, "backend": "openssh", "target": session.target, "mode": session.mode,
+                "active":active,"unresolved":unresolved,"requires_idle_ack":unresolved,"reopen_required":reopen_required,
+                "identity_source":"explicit_destination","verified_shell_identity":null}),
         )
+    }
+
+    pub async fn owns_command(&self, id: &str) -> bool {
+        if self.commands.lock().await.contains_key(id) {
+            return true;
+        }
+        self.operations
+            .lock()
+            .await
+            .values()
+            .any(|(old, _)| old == id)
     }
 
     pub async fn command_status(&self, id: &str) -> Result<Value> {
         let commands = self.commands.lock().await;
-        let record = commands.get(id).context("unknown connector command_id")?;
+        let record = commands
+            .get(id)
+            .ok_or_else(|| crate::fault::ExpiredReceipt {
+                command_id: id.to_owned(),
+                reason: "output_cache_capacity",
+                operation_id: None,
+            })?;
         Ok(command_value(id, record))
     }
 
@@ -594,7 +905,7 @@ impl ConnectorManager {
 
     pub async fn stream_read(&self, p: ConnectorReadParams) -> Result<Value> {
         let max = p.max_bytes.unwrap_or(16_384);
-        ensure!((4..=MAX_PAGE).contains(&max), "invalid max_bytes");
+        crate::fault::check("max_bytes", max as u64, 4, MAX_PAGE as u64, "bytes", None)?;
         let session_id = p
             .command_id
             .strip_prefix("stream:")
@@ -605,15 +916,21 @@ impl ConnectorManager {
         };
         let cursor = p.cursor.unwrap_or(0);
         let wait_ms = p.wait_ms.unwrap_or(1000);
-        ensure!(wait_ms <= 60_000, "invalid wait_ms");
+        crate::fault::check("wait_ms", wait_ms, 0, 60000, "ms", None)?;
         let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
         loop {
-            let notify = transport.notify.clone();
+            let notify = transport.notify.notified();
+            tokio::pin!(notify);
+            notify.as_mut().enable();
             let value = {
                 let buffer = transport
                     .buffer
                     .lock()
                     .map_err(|_| anyhow!("PTY buffer poisoned"))?;
+                ensure!(
+                    cursor <= buffer.start.saturating_add(buffer.bytes.len() as u64),
+                    "invalid output cursor"
+                );
                 buffer.page(cursor, max)
             };
             if value["text"].as_str().is_some_and(|s| !s.is_empty())
@@ -625,7 +942,7 @@ impl ConnectorManager {
             }
             let _ = timeout(
                 until.saturating_duration_since(tokio::time::Instant::now()),
-                notify.notified(),
+                notify,
             )
             .await;
         }
@@ -643,14 +960,10 @@ impl ConnectorManager {
         } else {
             p.text
         };
-        let writer = transport.writer.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut writer = writer.lock().map_err(|_| anyhow!("PTY writer poisoned"))?;
-            writer.write_all(text.as_bytes())?;
-            writer.flush()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
+        transport
+            .input
+            .send(text.into_bytes(), self.input_timeout, self.closing.clone())
+            .await?;
         Ok(json!({"sent": true, "remote_termination_confirmed": false}))
     }
 
@@ -682,24 +995,38 @@ impl ConnectorManager {
         let session = self.session(&p.session_id).await?;
         match &session.transport {
             SessionTransport::Pty(transport) => {
-                let writer = transport.writer.clone();
-                tokio::task::spawn_blocking(move || {
-                    writer
-                        .lock()
-                        .map_err(|_| anyhow!("PTY writer poisoned"))?
-                        .write_all(&[3])?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await??;
+                transport
+                    .input
+                    .send(vec![3], self.input_timeout, self.closing.clone())
+                    .await?;
             }
             SessionTransport::Exec(transport) => {
+                let _command = transport
+                    .command_lock
+                    .try_lock()
+                    .context("busy: SSH command active")?;
                 ensure!(
                     transport.unresolved.load(Ordering::SeqCst),
                     "exec interrupt requires an unresolved command"
                 );
+                ensure!(
+                    !transport.write_pending.load(Ordering::Acquire),
+                    "incomplete_write: inspect the original operation and reopen the transport"
+                );
                 let mut stdin = transport.stdin.lock().await;
-                stdin.write_all(&[3]).await?;
-                stdin.flush().await?;
+                ensure!(
+                    !self.closing.load(Ordering::Acquire),
+                    "stale_session: closing before interrupt"
+                );
+                transport.write_pending.store(true, Ordering::Release);
+                timeout(self.input_timeout, async {
+                    stdin.write_all(&[3]).await?;
+                    stdin.flush().await
+                })
+                .await
+                .map_err(|_| input::unknown_write())?
+                .map_err(|_| input::unknown_write())?;
+                transport.write_pending.store(false, Ordering::Release);
             }
         }
         Ok(json!({"interrupt_sent": true, "remote_termination_confirmed": false}))
@@ -711,9 +1038,40 @@ impl ConnectorManager {
             "confirmed_idle must be true after inspecting the original session"
         );
         let session = self.session(&p.session_id).await?;
-        let SessionTransport::Exec(transport) = &session.transport else {
-            return Ok(json!({"idle_acknowledged": true, "session_id": p.session_id}));
+        let transport = match &session.transport {
+            SessionTransport::Pty(t) => {
+                let (active, unknown) = t.input.status();
+                ensure!(!active, "busy: PTY input is active");
+                ensure!(
+                    !unknown,
+                    "incomplete_write: inspect the original operation and reopen the PTY"
+                );
+                return Ok(
+                    json!({"idle_acknowledged":true,"session_id":p.session_id,"remote_termination_confirmed":false}),
+                );
+            }
+            SessionTransport::Exec(t) => t,
         };
+        let _guard = transport
+            .command_lock
+            .try_lock()
+            .context("busy: cannot acknowledge a running command")?;
+        let mut commands = self.commands.lock().await;
+        ensure!(
+            !commands
+                .values()
+                .any(|c| c.session_id == p.session_id && c.finished.is_none()),
+            "busy: cannot acknowledge active SSH work"
+        );
+        ensure!(
+            !transport.write_pending.load(Ordering::Acquire),
+            "incomplete_write: inspect the original operation and reopen the transport"
+        );
+        for record in commands.values_mut() {
+            if record.session_id == p.session_id && record.requires_idle_ack() {
+                record.idle_acknowledged = true;
+            }
+        }
         transport.unresolved.store(false, Ordering::SeqCst);
         Ok(
             json!({"idle_acknowledged": true, "session_id": p.session_id, "remote_termination_confirmed": false}),
@@ -730,17 +1088,28 @@ impl ConnectorManager {
 
     pub async fn close(&self, p: ConnectorSessionParams) -> Result<Value> {
         Self::require_open(&p.session_id)?;
-        let session = self
-            .sessions
-            .lock()
-            .await
-            .remove(&p.session_id)
-            .context("unknown connector session: use the session_id from connector_open")?;
+        let session = {
+            let mut sessions = self.sessions.lock().await;
+            let mut commands = self.commands.lock().await;
+            let session = sessions
+                .remove(&p.session_id)
+                .context("unknown connector session: use the session_id from connector_open")?;
+            // Closing makes idle acknowledgement impossible. Preserve outcome
+            // and operation ID, but don't pin a dead session in the page cache.
+            for record in commands
+                .values_mut()
+                .filter(|c| c.session_id == p.session_id)
+            {
+                record.session_closed = true;
+            }
+            session
+        };
         match &session.transport {
             SessionTransport::Exec(transport) => {
                 let _ = transport.child.lock().await.kill().await;
             }
             SessionTransport::Pty(transport) => {
+                transport.input.close();
                 let _ = transport
                     .child
                     .lock()
@@ -754,8 +1123,28 @@ impl ConnectorManager {
     }
 
     pub async fn metrics(&self) -> Result<Value> {
+        let operations = self.operations.lock().await.len();
         let sessions = self.sessions.lock().await;
         let commands = self.commands.lock().await;
+        let mut active = commands.values().filter(|c| c.finished.is_none()).count();
+        let mut unresolved = 0;
+        let mut reopen_required = 0;
+        for session in sessions.values() {
+            match &session.transport {
+                SessionTransport::Exec(t) => {
+                    if t.unresolved.load(Ordering::Acquire) {
+                        unresolved += 1;
+                        reopen_required += usize::from(t.write_pending.load(Ordering::Acquire));
+                    }
+                }
+                SessionTransport::Pty(t) => {
+                    let (busy, unknown) = t.input.status();
+                    active += usize::from(busy);
+                    unresolved += usize::from(unknown);
+                    reopen_required += usize::from(unknown);
+                }
+            }
+        }
         let completed = commands
             .values()
             .filter(|command| command.state == "completed")
@@ -773,6 +1162,10 @@ impl ConnectorManager {
         Ok(json!({
             "backend":"openssh",
             "sessions":sessions.len(),
+            "operations":operations,
+            "active":active,
+            "requires_idle_ack":unresolved,
+            "reopen_required":reopen_required,
             "commands":commands.len(),
             "completed":completed,
             "unknown":unknown,
@@ -794,7 +1187,13 @@ impl ConnectorManager {
 
     async fn read_once(&self, id: &str, cursor: u64, max: usize) -> Result<Value> {
         let commands = self.commands.lock().await;
-        let record = commands.get(id).context("unknown connector command_id")?;
+        let record = commands
+            .get(id)
+            .ok_or_else(|| crate::fault::ExpiredReceipt {
+                command_id: id.to_owned(),
+                reason: "output_cache_capacity",
+                operation_id: None,
+            })?;
         command_page(id, record, cursor, max)
     }
 }
@@ -803,9 +1202,18 @@ fn command_page(id: &str, record: &CommandRecord, cursor: u64, max: usize) -> Re
     let actual = cursor.max(record.output_start);
     let offset = usize::try_from(actual - record.output_start).context("invalid output cursor")?;
     ensure!(offset <= record.output.len(), "invalid output cursor");
-    let end = (offset + max).min(record.output.len());
+    let mut end = (offset + max).min(record.output.len());
+    // Keep text pages independently decodable. Invalid binary output still
+    // has its exact base64 representation, including at arbitrary offsets.
+    if end < record.output.len() {
+        if let Err(err) = std::str::from_utf8(&record.output[offset..end]) {
+            if err.error_len().is_none() && err.valid_up_to() > 0 {
+                end = offset + err.valid_up_to();
+            }
+        }
+    }
     let bytes = record.output.get(offset..end).unwrap_or_default().to_vec();
-    let next = if end < record.output.len() {
+    let next = if end < record.output.len() || record.finished.is_none() {
         Some(record.output_start + end as u64)
     } else {
         None
@@ -875,6 +1283,7 @@ fn spawn_exec(target: &str, config_path: Option<&str>) -> Result<ExecTransport> 
         child: Mutex::new(child),
         command_lock: Mutex::new(()),
         unresolved: AtomicBool::new(false),
+        write_pending: AtomicBool::new(false),
     })
 }
 
@@ -918,7 +1327,7 @@ fn spawn_pty(
     let thread_notify = notify.clone();
     thread::spawn(move || pty_reader(reader, thread_buffer, thread_notify));
     Ok(PtyTransport {
-        writer: Arc::new(StdMutex::new(writer)),
+        input: input::PtyInput::new(writer),
         master: Arc::new(StdMutex::new(pair.master)),
         child: Arc::new(StdMutex::new(child)),
         buffer,
@@ -991,6 +1400,14 @@ fn command_value(id: &str, record: &CommandRecord) -> Value {
         "truncated":record.truncated,
         "retained_bytes":record.output.len(),
         "reason":record.reason,
+        "delivery": if record.finished.is_none() {"pending"} else {match record.sent { Some(true)=>"sent",Some(false)=>"not_sent",None=>"unknown" }},
+        "requires_idle_ack":record.requires_idle_ack(),
+        "idle_acknowledged":record.idle_acknowledged,
+        "session_closed":record.session_closed,
+        "error_code":if record.state=="unknown" && record.reason.contains("timeout"){Some("capture_timeout")}else if record.state=="unknown"{Some("outcome_unknown")}else{None},
+        "output_error_code":record.truncated.then_some("output_truncated"),
+        "transfer":record.transfer,
+        "script":record.script,
         "automatic_retry":false,
         "remote_termination_confirmed":false,
         "timing": {

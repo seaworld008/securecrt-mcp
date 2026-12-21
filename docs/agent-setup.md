@@ -11,19 +11,16 @@
 1. 先识别 OS/架构、AI 客户端/版本、终端/版本及已有 MCP/应用配置。阅读官方仓库
    README、docs/installation.md、docs/support-matrix.md 和对应客户端指南。
    检查有关配置但不打印秘密，不读取凭据文件或无关终端历史。
-2. 选择可核验的匹配来源。公开 v0.5.2 来自
-   3c3489ba267008af2e7bdcc09b0f890c56feb71b，早于 install 和当前 Windows
-   自包含脚本。检查所选包文件及 CLI help，不杜撰资产、不混搭二进制与适配器。
-   缺少当前入口时，保留最新 main 及配套文档，用 git rev-parse HEAD 记录提交，
-   核对该提交的成功 CI，再用 Rust 1.88+ 执行 cargo build --release --locked；
-   或选择成功 CI 中对应已测试提交、OS/架构的包。
-   用同来源的 Release SHA256SUMS 或 CI ZIP sidecar 校验，记录源码与二进制身份。
+2. 优先选择正式版，核对架构、来源、版本、SHA256SUMS 和 CLI help，完整解压到新目录。
+   Windows 使用 Start.cmd 或 tools 中的单项启动器。安装后按 paths 加载脚本。需要
+   独立脚本时再使用 export-portable。源码构建时记录 git rev-parse HEAD，核对该提交的
+   成功 CI 并使用 cargo build --release --locked。切勿混用不同构建。
 3. 增量修改，保留其他 MCP、审批、工具范围、策略、令牌和 SSH 登录。不改全局
    PATH、不绕过系统安全提示。说明 install 即使只用 Claude 也会写 Codex；
    Claude-only 应使用 init，将稳定路径的已校验二进制单独注册到 Claude。
    Claude Code 与 Desktop 是两套配置。所有入口使用二进制绝对路径、["serve"]
    及同一绝对路径 SECURECRT_MCP_HOME。Windows 使用 paths 打印的已绑定入口。
-   独立 ZIP 脚本依赖终端环境，检查目录冲突。优先沿用已有或默认目录，
+   按需导出的独立脚本依赖终端环境，检查目录冲突。优先沿用已有或默认目录，
    不为切换目录破坏已登录终端。
 4. 用同一二进制/应用目录执行 doctor --offline；Xshell 另做后端离线检查。
    可用且已获准时，使用原生 UI 工具在空闲边界加载桥接；否则只暂停依赖步骤，
@@ -55,15 +52,11 @@ Set up https://github.com/seaworld008/securecrt-mcp for me.
    docs/installation.en.md, docs/support-matrix.md and the selected client guide.
    Inspect relevant configuration without printing secrets; do not read
    credential files or unrelated terminal history.
-2. Choose a matching, verifiable source. Public v0.5.2 is from
-   3c3489ba267008af2e7bdcc09b0f890c56feb71b and predates install and current
-   self-contained Windows scripts. Inspect the chosen archive and CLI help;
-   do not invent assets or mix binaries/adapters. If current entries are
-   missing, keep current main and its matching docs, record git rev-parse HEAD,
-   confirm successful CI for that commit, then use Rust 1.88+ and
-   cargo build --release --locked; or select a successful CI bundle tied to
-   its exact tested commit/OS/architecture. Verify the release SHA256SUMS or
-   CI ZIP sidecar from that same source. Record source and binary identity.
+2. Prefer a stable package. Check the architecture, source, version, SHA256SUMS and CLI help.
+   Extract it to a fresh directory. Windows uses Start.cmd or direct launchers in tools.
+   Use paths after installation. Run export-portable only for standalone deployment.
+   For source builds record git rev-parse HEAD, verify CI for that commit and use
+   cargo build --release --locked. Keep binaries and entries from the same build.
 3. Make incremental changes, preserving other MCP entries, approvals, tool
    restrictions, policies, tokens and existing SSH logins. Do not change
    global PATH or bypass OS security prompts. Explain that install writes
@@ -71,7 +64,7 @@ Set up https://github.com/seaworld008/securecrt-mcp for me.
    and a stable verified binary path, then register it in Claude. Claude Code
    and Desktop configurations are separate. Use the absolute binary with
    args ["serve"] and the same absolute SECURECRT_MCP_HOME everywhere.
-   Use the installed Windows entry bound to that home. A standalone ZIP
+   Use the installed Windows entry bound to that home. An exported portable
    script depends on the terminal environment. Check for conflicting homes.
    Prefer the existing/default home rather than disrupting logged-in terminals.
 4. Run doctor --offline using that binary/home; for Xshell also use its

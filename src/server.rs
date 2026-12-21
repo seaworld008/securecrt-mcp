@@ -3,16 +3,23 @@ use rmcp::{ErrorData as McpError, handler::server::wrapper::Parameters, tool, to
 use serde_json::{Value, json};
 use tokio::time::Duration;
 
+mod doctor;
 mod protocol;
+mod script;
 
 #[derive(Clone)]
 pub struct SecureCrtServer {
     engine: Engine,
     xshell: Option<Engine>,
+    engine_ref: String,
 }
 impl SecureCrtServer {
     pub fn new(engine: Engine, xshell: Option<Engine>) -> Self {
-        Self { engine, xshell }
+        Self {
+            engine,
+            xshell,
+            engine_ref: doctor::label(&uuid::Uuid::new_v4().to_string()),
+        }
     }
 
     async fn operation_status(
@@ -56,9 +63,12 @@ impl SecureCrtServer {
             Some(engine) => engine.status(id).await,
             None => self.engine.connectors.command_status(id).await,
         }
-        .map_err(|_| crate::fault::BridgeFault {
-            message: "unknown/expired operation_id receipt; never infer non-execution".into(),
-            sent: None,
+        .map_err(|error| crate::fault::ExpiredReceipt {
+            reason: error
+                .downcast_ref::<crate::fault::ExpiredReceipt>()
+                .map_or("unavailable", |e| e.reason),
+            command_id: id.clone(),
+            operation_id: Some(operation.to_owned()),
         })?;
         receipt["backend"] = json!(name);
         Ok(receipt)
@@ -76,7 +86,21 @@ impl SecureCrtServer {
 fn result(value: anyhow::Result<Value>) -> Result<rmcp::model::CallToolResult, McpError> {
     value
         .map(rmcp::model::CallToolResult::structured)
-        .map_err(|e| McpError::invalid_params(e.to_string(), Some(crate::fault::details(&e))))
+        .map_err(|e| {
+            let data = crate::fault::details(&e);
+            let message = data["message"]
+                .as_str()
+                .unwrap_or("Connector request failed")
+                .to_owned();
+            McpError::invalid_params(message, Some(data))
+        })
+}
+
+fn discovery_error(error: &anyhow::Error) -> &'static str {
+    match crate::fault::code(&error.to_string()) {
+        "bridge_incompatible" => "bridge protocol mismatch: check connector_doctor",
+        other => other,
+    }
 }
 
 fn project_screen(mut value: Value, p: &crate::connector::ConnectorScreenParams) -> Value {
@@ -122,9 +146,18 @@ fn project_screen(mut value: Value, p: &crate::connector::ConnectorScreenParams)
 
 fn desktop_target(session: &mut Value, backend: &str) {
     session["backend"] = json!(backend);
+    if let Some((instance, _)) = session["id"].as_str().and_then(|s| s.split_once('/')) {
+        session["instance_ref"] = json!(doctor::label(instance));
+    }
     session["target"] = session["id"].clone();
     session["handle_kind"] = json!("discovery");
     session["requires_open"] = json!(true);
+    session["target_evidence"] = json!({
+        "source": if backend == "xshell" { "sampled_named_session" } else { "retained_native_tab" },
+        "endpoint_source":"configured_or_terminal_reported","host_verified":false,
+        "nested_host":null, "authenticated_host_fingerprint":null,
+        "warning":"The configured endpoint and title do not identify a nested shell. Reconnects can occur between samples."
+    });
     // Keep the historical alias for readers that inspect screens by discovery ID.
     session["session_id"] = session["id"].clone();
 }
@@ -160,6 +193,14 @@ fn namespace_batch(mut value: Value, backend: &str) -> anyhow::Result<Value> {
 #[tool_router]
 impl SecureCrtServer {
     #[tool(
+        description = "Read effective limits, process scope, installed and loaded versions, per-instance heartbeat and recovery actions. Redacted. No shell input, session enumeration or automatic repair.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn connector_doctor(&self) -> Result<rmcp::model::CallToolResult, McpError> {
+        result(Ok(self.diagnostic_report().await))
+    }
+
+    #[tool(
         description = "List sessions. For SecureCRT/Xshell, pass the selected target to connector_open before executing. The discovery ID is NOT an execution handle.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
@@ -184,6 +225,7 @@ impl SecureCrtServer {
             async {
                 let openssh = openssh?;
                 let mut response = json!({
+                    "engine_ref":self.engine_ref,
                     "securecrt": [],
                     "xshell": [],
                     "xshell_enumeration": "unavailable",
@@ -206,7 +248,7 @@ impl SecureCrtServer {
                             })
                             .collect::<Vec<_>>());
                     }
-                    Err(error) => response["securecrt_error"] = json!(error.to_string()),
+                    Err(error) => response["securecrt_error"] = json!(discovery_error(&error)),
                 }
                 if let Some(probe) = xshell {
                     match probe {
@@ -225,7 +267,7 @@ impl SecureCrtServer {
                                 }
                             }
                         }
-                        Err(error) => response["xshell_error"] = json!(error.to_string()),
+                        Err(error) => response["xshell_error"] = json!(discovery_error(&error)),
                     }
                 } else {
                     response["xshell_error"] = json!("Xshell bridge is not configured; run init and start mcp-xshell.js inside Xshell");
@@ -267,14 +309,6 @@ impl SecureCrtServer {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    let instance = value["bridge_instance"].as_str().unwrap_or_default();
-                    let attachment = if !instance.is_empty()
-                        && !attachment.starts_with(&(instance.to_owned() + "/"))
-                    {
-                        format!("{instance}/{attachment}")
-                    } else {
-                        attachment
-                    };
                     value["handle_kind"] = json!("attachment");
                     value["requires_open"] = json!(false);
                     value["attachment_id"] = json!(attachment);
@@ -315,7 +349,27 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Execute once on a bound SecureCRT, Xshell or OpenSSH exec session. Use the session_id from connector_open. For long commands use a short wait_ms and a sufficient timeout_ms, then poll connector_get_status. Never replay an unknown outcome.",
+        description = "Explicitly send a policy-checked POSIX identity probe (uname -n, id -un, optionally MCP_TARGET_ENV) to an inspected idle SecureCRT tab. Requires a fresh screen_token. A match gives one 30-second checked send, not authenticated host proof.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn connector_verify_target(
+        &self,
+        Parameters(p): Parameters<crate::execution::target::VerifyParams>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        let Some(attachment) = p.session_id.strip_prefix("securecrt/").map(str::to_owned) else {
+            return result(Err(anyhow::anyhow!(
+                "unsupported_capability: identity probe requires a retained SecureCRT attachment"
+            )));
+        };
+        result(self.engine.verify_target(p, attachment).await)
+    }
+
+    #[tool(
+        description = "Execute once on an explicit binding. Set expected_target for a one-use checked POSIX send. See connector_doctor for effective limits. Use a short wait_ms and poll connector_get_status by operation_id. Never replay an unknown outcome.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -326,13 +380,25 @@ impl SecureCrtServer {
         &self,
         Parameters(p): Parameters<crate::connector::ConnectorExecParams>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        if let Some(attachment) = p.session_id.strip_prefix("xshell/") {
+        let (engine, attachment) = if let Some(id) = p.session_id.strip_prefix("securecrt/") {
+            (&self.engine, id)
+        } else if let Some(id) = p.session_id.strip_prefix("xshell/") {
+            if p.expected_target.is_some() {
+                return result(Err(anyhow::anyhow!(
+                    "unsupported_capability: Xshell name selection cannot prove tab continuity for checked input"
+                )));
+            }
             let Some(xshell) = &self.xshell else {
                 return result(Err(anyhow::anyhow!("Xshell bridge is unavailable")));
             };
-            return result(
-                xshell
-                    .exec(crate::terminal::ExecParams {
+            (xshell, id)
+        } else {
+            return result(self.engine.connectors.exec(p).await);
+        };
+        result(
+            engine
+                .exec_guarded(
+                    crate::terminal::ExecParams {
                         attachment_id: attachment.to_owned(),
                         command: p.command,
                         mode: p.mode.unwrap_or_default(),
@@ -343,33 +409,61 @@ impl SecureCrtServer {
                         max_bytes: p.max_bytes,
                         wait_for: p.wait_for,
                         prefer_native_log: p.prefer_native_log,
-                    })
-                    .await,
-            );
-        }
-        if let Some(attachment) = p.session_id.strip_prefix("securecrt/") {
-            return result(
-                self.engine
-                    .exec(crate::terminal::ExecParams {
-                        attachment_id: attachment.to_owned(),
-                        command: p.command,
-                        mode: p.mode.unwrap_or_default(),
-                        expected_prompt: p.expected_prompt,
-                        operation_id: p.operation_id,
-                        timeout_ms: p.timeout_ms,
-                        wait_ms: p.wait_ms,
-                        max_bytes: p.max_bytes,
-                        wait_for: p.wait_for,
-                        prefer_native_log: p.prefer_native_log,
-                    })
-                    .await,
-            );
-        }
-        result(self.engine.connectors.exec(p).await)
+                    },
+                    p.expected_target
+                        .map(crate::execution::target::Guard::Execute),
+                )
+                .await,
+        )
     }
 
     #[tool(
-        description = "Run up to 20 sequential commands on a bound SecureCRT, Xshell or OpenSSH session. Desktop batches return a batch_id for connector_get_batch_status. Unknown outcomes always stop the batch.",
+        description = "Execute an approved UTF-8 inline script once. Supports literal sh inspections and printf, or Python print(JSON string) lines. Requires a checked SecureCRT target or exact OpenSSH destination. No upload, secret input, general code or automatic retries.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn connector_exec_script(
+        &self,
+        Parameters(p): Parameters<script::ScriptParams>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        result(self.execute_script(p).await)
+    }
+
+    #[tool(
+        description = "Upload approved UTF-8 text to an existing private 0700 .securecrt-mcp-transfer directory on a bound POSIX OpenSSH exec session with Python 3. Up to 1048576 bytes, 32768 per line. Explicit overwrite decision. Check transfer.state. Never sends the file for execution.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn connector_upload(
+        &self,
+        Parameters(p): Parameters<crate::connector::transfer::Upload>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        result(self.engine.connectors.upload(p).await)
+    }
+
+    #[tool(
+        description = "Explicitly read one private 0600 single-link UTF-8 artifact on a bound POSIX OpenSSH exec session, up to 524288 bytes. Requires remote Python 3. Verify transfer.state, then follow output.next_cursor. No local paths or automated collection.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn connector_download(
+        &self,
+        Parameters(p): Parameters<crate::connector::transfer::Download>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        result(self.engine.connectors.download(p).await)
+    }
+
+    #[tool(
+        description = "Run 1..20 sequential commands on one bound session. Use connector_get_batch_status with the backend-qualified batch_id. Desktop returns immediately. OpenSSH waits and retains progress. Unknown outcomes stop the batch.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -423,7 +517,27 @@ impl SecureCrtServer {
     }
 
     #[tool(
-        description = "Read progress and results for a SecureCRT or Xshell batch. This only reads the existing batch and never sends or retries commands.",
+        description = "Run one explicit fixed check (uptime, disk_usage, kernel or effective_uid) across 1..8 independently verified SecureCRT attachments. No arbitrary shell text. Poll connector_get_batch_status for per-target results as they finish.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn connector_exec_multi(
+        &self,
+        Parameters(p): Parameters<crate::execution::multi::MultiParams>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        result(
+            self.engine
+                .exec_multi(p)
+                .await
+                .and_then(|v| namespace_batch(v, "securecrt")),
+        )
+    }
+
+    #[tool(
+        description = "Read retained progress and results for SecureCRT, Xshell, OpenSSH batches or a verified multi-target check in this Engine. Never sends or retries commands.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn connector_get_batch_status(
@@ -447,10 +561,13 @@ impl SecureCrtServer {
                 None => Err(anyhow::anyhow!("Xshell bridge is unavailable")),
             });
         }
-        if p.batch_id.starts_with("openssh/") {
-            return result(Err(anyhow::anyhow!(
-                "OpenSSH batches complete in connector_exec_batch; no separate status ledger is retained"
-            )));
+        if let Some(id) = p.batch_id.strip_prefix("openssh/") {
+            return result(
+                self.engine
+                    .connectors
+                    .batch_status(id)
+                    .and_then(|v| namespace_batch(v, "openssh")),
+            );
         }
         result(Err(anyhow::anyhow!(
             "batch_id must include its connector backend"
@@ -465,19 +582,36 @@ impl SecureCrtServer {
         &self,
         Parameters(p): Parameters<crate::connector::ConnectorReadParams>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        match self.engine.connectors.read(p.clone()).await {
-            Ok(value) => result(Ok(value)),
-            Err(_) => result(
-                self.command_engine(&p.command_id)
-                    .await
-                    .output(crate::model::OutputParams {
+        if let Err(error) = crate::fault::check(
+            "max_bytes",
+            p.max_bytes.unwrap_or(16384) as u64,
+            4,
+            65536,
+            "bytes",
+            None,
+        )
+        .and_then(|()| crate::fault::check("wait_ms", p.wait_ms.unwrap_or(0), 0, 60000, "ms", None))
+        {
+            return result(Err(error));
+        }
+        let engine = self.command_engine(&p.command_id).await;
+        if !engine.owns_command(&p.command_id).await
+            && self.engine.connectors.owns_command(&p.command_id).await
+        {
+            return result(self.engine.connectors.read(p).await);
+        }
+        result(
+            engine
+                .read_page(
+                    crate::model::OutputParams {
                         command_id: p.command_id,
                         cursor: p.cursor.and_then(|v| usize::try_from(v).ok()),
                         max_bytes: p.max_bytes,
-                    })
-                    .await,
-            ),
-        }
+                    },
+                    p.wait_ms.unwrap_or(0),
+                )
+                .await,
+        )
     }
 
     #[tool(
@@ -488,10 +622,25 @@ impl SecureCrtServer {
         &self,
         Parameters(p): Parameters<crate::connector::ConnectorScreenParams>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        if p.tail_lines.is_some_and(|n| !(1..=200).contains(&n))
-            || p.max_bytes.is_some_and(|n| !(4..=65536).contains(&n))
-        {
-            return result(Err(anyhow::anyhow!("invalid screen tail_lines/max_bytes")));
+        if let Err(error) = crate::fault::check(
+            "tail_lines",
+            p.tail_lines.unwrap_or(1) as u64,
+            1,
+            200,
+            "lines",
+            None,
+        )
+        .and_then(|()| {
+            crate::fault::check(
+                "max_bytes",
+                p.max_bytes.unwrap_or(65536) as u64,
+                4,
+                65536,
+                "bytes",
+                None,
+            )
+        }) {
+            return result(Err(error));
         }
         let project = |value| project_screen(value, &p);
         if let Some(attachment) = p.session_id.strip_prefix("xshell/") {
@@ -502,6 +651,11 @@ impl SecureCrtServer {
         }
         if let Some(attachment) = p.session_id.strip_prefix("securecrt/") {
             return result(self.engine.attachment_screen(attachment).await.map(project));
+        }
+        if p.session_id.starts_with("openssh/") {
+            return result(Err(anyhow::anyhow!(
+                "unsupported_capability: OpenSSH is not a retained desktop frame"
+            )));
         }
         result(self.engine.inspect_screen(&p.session_id).await.map(project))
     }
@@ -583,15 +737,13 @@ impl SecureCrtServer {
             );
         }
         let command_id = p.command_id.expect("validated command selector");
-        if let Ok(status) = self.engine.connectors.command_status(&command_id).await {
-            return result(Ok(status));
+        let engine = self.command_engine(&command_id).await;
+        if !engine.owns_command(&command_id).await
+            && self.engine.connectors.owns_command(&command_id).await
+        {
+            return result(self.engine.connectors.command_status(&command_id).await);
         }
-        result(
-            self.command_engine(&command_id)
-                .await
-                .status(&command_id)
-                .await,
-        )
+        result(engine.status(&command_id).await)
     }
 
     #[tool(

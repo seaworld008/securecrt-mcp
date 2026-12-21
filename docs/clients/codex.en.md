@@ -4,7 +4,7 @@
 
 ## Choose automatic installation or manual registration
 
-Current-main `install` writes only the `securecrt` MCP command/arguments/home in Codex, preserving unrelated configuration, comments and existing approvals/tool restrictions. It uses absolute `CODEX_HOME/config.toml` when set, otherwise the user's `.codex/config.toml`. It adds default startup/tool timeouts only when absent. The public v0.5.2 binary predates this installer; v0.5.3 contains current main; check [source selection](../installation.en.md#1-select-and-verify-the-source) first.
+Current-main `install` writes only the `securecrt` MCP command/arguments/home in Codex, preserving unrelated configuration, comments and existing approvals/tool restrictions. It uses absolute `CODEX_HOME/config.toml` when set, otherwise the user's `.codex/config.toml`. It adds default startup/tool timeouts only when absent. Reload the client after upgrading. Check [source selection](../installation.en.md#1-select-and-verify-the-source) and the actual tool list first.
 
 For manual registration, keep the verified binary at a stable absolute path and run its `init` with the chosen application home. Inspect existing entries before adding; if `securecrt` already exists, merge only its command, arguments and home, preserving other env keys and approval/tool restrictions.
 
@@ -33,7 +33,7 @@ On macOS/Linux replace both values with absolute Unix paths; do not use `~` as a
 
 For a Windows custom home, the terminal process must inherit the same variable; Codex's env does not set SecureCRT/Xshell's env. Follow the [application-directory instructions](../installation.en.md#2-choose-the-application-directory-and-client) and preserve existing logged-in terminals.
 
-The binary's `codex-config --toolset terminal --approval-mode prompt` prints an optional additive block; it does not write Codex files. Inspect its output and installed-client support before merging. Keep operator/organization policy; do not replace existing approval rules with generated defaults. [Official Codex MCP documentation](https://developers.openai.com/codex/mcp/)
+In this build, `codex-config --toolset terminal --approval-mode prompt` prints an optional block without per-tool automatic approval overrides. The existing configuration may still include per-tool rules. Verify them using the [official configuration reference](https://developers.openai.com/codex/config-reference/). Preserve existing policy and tool restrictions. After reloading, inspect `tools/list` and follow [diagnostics](../operations.en.md) to compare the process with the installed build.
 
 ## Verify loading and real operation
 

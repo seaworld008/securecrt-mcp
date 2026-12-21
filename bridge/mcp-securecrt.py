@@ -18,7 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
-BRIDGE_VERSION = "0.6.0"
+BRIDGE_VERSION = "0.7.0"
 SCRIPT_SHA256 = None
 PROTOCOL_VERSION = 2
 MAX_FRAME = 262144
@@ -115,6 +115,7 @@ class NativeAdapter:
         self.app = app
         self.now = now or (lambda: int(time.time() * 1000))
         self.instance = str(uuid.uuid4())
+        self.last_clock = self.now()
         self.sessions, self.tokens, self.captures, self.unresolved_sessions, self.attachments = {}, {}, {}, {}, {}
         self.request_deadline = None
         self.send_attempted = False
@@ -135,11 +136,23 @@ class NativeAdapter:
         try:
             return (not entry['revoked'] and entry['tab'].Session.Connected
                     and 1 <= entry['tab'].Index <= self.app.GetTabCount()
+                    and entry['tab'].Caption == entry['caption']
                     and metadata(entry['tab']) == entry['metadata'])
         except Exception:
             return False
 
     def maintain(self):
+        now = self.now()
+        if now < self.last_clock:
+            # Never extend the life of proof material by moving the clock back.
+            self.tokens.clear()
+            self.attachments.clear()
+            for entry in self.sessions.values():
+                entry.pop('proof', None)
+                entry['expires'] = now - 1
+            for capture in self.captures.values():
+                capture['until'] = now
+        self.last_clock = now
         for entry in self.sessions.values():
             if not self._alive(entry): entry['revoked'] = True
         self.tokens = {k: v for k, v in self.tokens.items() if self.now() <= v['expires']}
@@ -192,7 +205,7 @@ class NativeAdapter:
             else:
                 if len(self.sessions) >= 128: fail('session_limit')
                 sid = self.instance + '/' + str(uuid.uuid4())
-                e = dict(tab=tab, metadata=metadata(tab), revoked=False, expires=self.now() + LEASE_MS)
+                e = dict(tab=tab, caption=tab.Caption, metadata=metadata(tab), revoked=False, expires=self.now() + LEASE_MS)
                 self.sessions[sid] = e
             result.append(dict(id=sid, index=index, caption=tab.Caption, connected=True,
                                lease_expires_ms=e['expires'], unresolved=self.unresolved_sessions.get(sid), **e['metadata']))
@@ -235,19 +248,26 @@ class NativeAdapter:
             previous = frame
         else:
             fail('unstable_screen: wait for a stable native frame before requesting a token')
-        digest = hashlib.sha256((text + '\0' + str(result['cursor_row']) + ':' + str(result['cursor_column'])).encode('utf-8')).hexdigest()
+        if rows != int(s.Rows) or columns != int(s.Columns) or not self._alive(entry):
+            fail('unstable_screen: identity or dimensions changed')
+        digest = hashlib.sha256(json.dumps([text, rows, result], sort_keys=True).encode('utf-8')).hexdigest()
         result.update(text=text, rows=rows, digest=digest)
         return result
 
     def read_screen(self, session):
         e = self._session(session)
         result = self._screen(e)
+        proof = e.get('proof')
+        if proof and (proof['expires'] <= self.now() or proof['digest'] != result['digest']):
+            e.pop('proof', None)
+        result['probe_frame_unchanged'] = bool(e.get('proof')) and e['proof']['owner'] == self.owner
         token = str(uuid.uuid4())
         self.tokens = {k: v for k, v in self.tokens.items()
                        if v['session'] != session and v['expires'] >= self.now()}
-        self.tokens[token] = dict(session=session, digest=result.pop('digest'), expires=self.now() + SCREEN_MS)
+        self.tokens[token] = dict(session=session, owner=self.owner, digest=result.pop('digest'), expires=self.now() + SCREEN_MS)
         result.update(session=session, screen_token=token, token_expires_ms=self.now() + SCREEN_MS,
-                      configured_endpoint=e['metadata'],
+                      configured_endpoint=e['metadata'], session_lease_expires_ms=e['expires'],
+                      active_capture=next((dict(capture_id=c['id']) for c in self.captures.values() if c['session'] == session), None),
                       unresolved=self.unresolved_sessions.get(session),
                       context_warning='Configured endpoint is not proof of the current nested SSH target.')
         return result
@@ -263,7 +283,7 @@ class NativeAdapter:
         if not prompt or any(ord(c) < 32 for c in prompt): fail('invalid expected_prompt')
         token = self.tokens.pop(screen_token, None)
         current = self._screen(e)
-        if (not token or token['session'] != session or self.now() > token['expires']
+        if (not token or token['owner'] != self.owner or token['session'] != session or self.now() > token['expires']
                 or token['digest'] != current['digest']):
             self.metrics['context_rejections'] += 1
             fail('stale_screen: read the terminal again before sending')
@@ -282,8 +302,35 @@ class NativeAdapter:
                     and self.now() <= a['expires']):
                 fail('ownership_conflict: another connector owns this session; no input sent')
 
+    def checked_begin(self, session, attachment_id, text, capture_id, runtime_ms, guard,
+                      expected_prompt=None, completion_marker=None):
+        self.maintain()
+        a = self._attachment(attachment_id, write=True)
+        if session != a['session'] or not completion_marker or not isinstance(guard, dict):
+            fail('target_changed: invalid checked attachment')
+        if expected_prompt is not None and expected_prompt.rstrip() != a['context']['current_line']:
+            fail('prompt_mismatch')
+        if 'screen_token' in guard:
+            frame = self.tokens.pop(guard['screen_token'], None)
+            if not frame or frame['session'] != session or frame['owner'] != self.owner:
+                fail('stale_screen: inspect the bound screen')
+            frame['probe'] = True
+        else:
+            frame = a['entry'].get('proof')
+            if (not frame or frame['id'] != guard.get('verification_id') or
+                    frame['owner'] != self.owner or frame['aid'] != attachment_id):
+                fail('target_unverified: recheck the original attachment')
+            a['entry'].pop('proof')
+        return self._begin(session, 'attachment:' + attachment_id, a['context']['current_line'],
+                           text, capture_id, runtime_ms, completion_marker, frame)
+
     def begin(self, session, screen_token, expected_prompt, text, capture_id, runtime_ms,
               completion_marker=None):
+        return self._begin(session, screen_token, expected_prompt, text, capture_id,
+                           runtime_ms, completion_marker, None)
+
+    def _begin(self, session, screen_token, expected_prompt, text, capture_id, runtime_ms,
+               completion_marker, check):
         self.maintain()
         self._ownership(session)
         if any(c['session'] == session for c in self.captures.values()): fail('busy: this session has an active capture')
@@ -310,21 +357,44 @@ class NativeAdapter:
                 fail('stale_screen: verified frame changed during native selection; nothing sent')
         elif self._input(e) != guarded:
             fail('context_changed: verified input changed during native selection; nothing sent')
+        if check:
+            line = guarded['current_line']
+            if not line.endswith(('$', '#', '%')) or any(
+                    x in line.lower() for x in ('password', 'passphrase', '--more--', '密码', 'otp:', 'verification code')):
+                fail('input_context_required')
+            if self.now() >= check['expires'] or self._screen(e)['digest'] != check['digest']:
+                fail('stale_screen: checked frame changed or expired')
         s = e['tab'].Screen
         self._before_send()
         self.captures[capture_id] = dict(id=capture_id, session=session, entry=e, owner=self.owner,
             until=self.now() + runtime_ms, heartbeat=self.now(), old_sync=s.Synchronous,
             old_ignore=s.IgnoreEscape, completion_marker=completion_marker, pending=b'',
+            probe=bool(check and check.get('probe')),
             attachment_id=screen_token[len('attachment:'):] if screen_token.startswith('attachment:') else None)
         try:
             s.Synchronous = True
             s.IgnoreEscape = True
+            if check and (self._screen(e)['digest'] != check['digest'] or self.now() >= check['expires']):
+                fail('stale_screen: checked frame changed or expired')
+            if not self._alive(e):
+                fail('stale_session: native target changed before send')
+            self._before_send()
+            e.pop('proof', None)
+            self.tokens = {k: v for k, v in self.tokens.items() if v['session'] != session}
+        except Exception:
+            old = self.captures.pop(capture_id)
+            try:
+                s.Synchronous, s.IgnoreEscape = old['old_sync'], old['old_ignore']
+            except Exception:
+                self.unresolved_sessions[session] = dict(session=session, capture_id=capture_id, owner=self.owner)
+            raise
+        try:
             self.send_attempted = True
             s.Send(text + '\r')
         except Exception:
             self.end(capture_id, False)
             fail('send_unknown: native send failed; command may already have been delivered')
-        return dict(capture_id=capture_id, sent=True)
+        return dict(capture_id=capture_id, sent=True, checked=bool(check))
 
     def poll(self, capture_id, wait_for=None):
         return self.poll_bulk(capture_id, wait_for=wait_for, max_reads=1)
@@ -386,7 +456,10 @@ class NativeAdapter:
                     or elapsed > 2 or time.monotonic() - started >= drain_budget_ms / 1000): break
         end = min(len(pending), MAX_CHUNK)
         while end and end < len(pending) and (pending[end] & 0xC0) == 0x80: end -= 1
-        data, c['pending'] = pending[:end], pending[end:]
+        # Use a view while draining an already-read long line. Copy only the
+        # response chunk, never the entire remaining native buffer per poll.
+        data = bytes(pending[:end])
+        c['pending'] = memoryview(pending)[end:] if end < len(pending) else b''
         self.metrics['chunks'] += 1
         self.metrics['bytes'] += len(data)
         return dict(text=data.decode('utf-8'), overflow=overflow,
@@ -405,7 +478,7 @@ class NativeAdapter:
         self.captures.pop(capture_id)
         sid = c['session']
         c['entry']['expires'] = self.now() + LEASE_MS
-        if not confirmed_complete: self.unresolved_sessions[sid] = dict(session=sid, capture_id=c['id'])
+        if not confirmed_complete: self.unresolved_sessions[sid] = dict(session=sid, capture_id=c['id'], owner=c['owner'])
         errors = []
         attachment = self.attachments.get(c.get('attachment_id'))
         if confirmed_complete and c.get('completion_marker') and attachment:
@@ -427,7 +500,7 @@ class NativeAdapter:
         for prop, value in (('Synchronous', c['old_sync']), ('IgnoreEscape', c['old_ignore'])):
             try: setattr(c['entry']['tab'].Screen, prop, value)
             except Exception as exc: errors.append(type(exc).__name__)
-        if errors: self.unresolved_sessions[sid] = dict(session=sid, capture_id=c['id'])
+        if errors: self.unresolved_sessions[sid] = dict(session=sid, capture_id=c['id'], owner=c['owner'])
         if attachment:
             # The owner confirms completion only after Rust parsed this capture's POSIX
             # marker. A prompt/snapshot/unknown result grants NO redraw/rebase credit.
@@ -435,7 +508,18 @@ class NativeAdapter:
             attachment['awaiting_prompt'] = owned_complete
             attachment['completion_marker'] = c.get('completion_marker') if owned_complete else None
             attachment['expires'] = self.now() + 600000
-        return dict(released=True, unresolved=sid in self.unresolved_sessions, restore_errors=errors)
+        ready = False
+        if attachment and c.get('probe') and owned_complete and self.owner == c['owner']:
+            try:
+                self._attachment_context(attachment)
+                frame = self._screen(c['entry'])
+                if all(frame[k] == v for k, v in attachment['context'].items()):
+                    c['entry']['proof'] = dict(id=capture_id, owner=c['owner'], aid=c['attachment_id'],
+                                               digest=frame['digest'], expires=self.now() + SCREEN_MS)
+                    ready = True
+            except Exception:
+                c['entry'].pop('proof', None)
+        return dict(released=True, verification_ready=ready, unresolved=sid in self.unresolved_sessions, restore_errors=errors)
 
     def interrupt(self, session, capture_id):
         c = self.captures.get(capture_id) or self.unresolved_sessions.get(session)
@@ -459,6 +543,7 @@ class NativeAdapter:
         self._ownership(session)
         self._guard(session, screen_token, expected_prompt)
         self.unresolved_sessions.pop(session, None)
+        self.sessions[session].pop('proof', None)
         result = dict(idle_acknowledged=True, remote_termination_confirmed=False)
         try: result['screen'] = self.read_screen(session)
         except Exception as exc: result.update(screen_error=str(exc), action='read_screen before the next operation')
@@ -474,7 +559,8 @@ class NativeAdapter:
         string(text, 'text', 8192)
         e = self._guard(session, screen_token, expected_prompt)
         self._before_send()
-        self.unresolved_sessions[session] = dict(session=session, capture_id='raw-' + str(uuid.uuid4()))
+        e.pop('proof', None)
+        self.unresolved_sessions[session] = dict(session=session, capture_id='raw-' + str(uuid.uuid4()), owner=self.owner)
         self.send_attempted = True
         e['tab'].Screen.Send(text + ('\r' if append_enter else ''))
         return dict(sent=True, unresolved=self.unresolved_sessions[session])
@@ -526,7 +612,8 @@ class NativeAdapter:
         self.attachments[aid] = dict(session=session, entry=e, mode=mode, context=context,
                                     owner=self.owner, expires=self.now()+600000)
         return dict(attachment_id=aid, session=session, mode=mode, current_line=context['current_line'],
-                    lease_expires_ms=self.now()+600000, configured_endpoint=e['metadata'],
+                    lease_expires_ms=self.now()+600000, attachment_expires_ms=self.attachments[aid]['expires'],
+                    session_lease_expires_ms=e['expires'], configured_endpoint=e['metadata'],
                     configured_endpoint_fingerprint=hashlib.sha256(json.dumps(e['metadata'],sort_keys=True).encode()).hexdigest(),
                     authenticated_host_fingerprint=None, native_keyboard_lock=False,
                     input_detection='sampled-context-only', unresolved=self.unresolved_sessions.get(session))
@@ -613,8 +700,12 @@ class NativeAdapter:
 
     def heartbeat(self, attachment_id):
         a = self._attachment(attachment_id)
+        unchanged = self._input(a['entry']) == a['context']
+        if not unchanged and a['entry'].get('proof', {}).get('aid') == attachment_id:
+            a['entry'].pop('proof', None)
         return dict(attachment_id=attachment_id, session=a['session'], lease_expires_ms=a['expires'],
-                    context_unchanged=self._input(a['entry']) == a['context'],
+                    attachment_expires_ms=a['expires'], session_lease_expires_ms=a['entry']['expires'],
+                    context_unchanged=unchanged,
                     unresolved=self.unresolved_sessions.get(a['session']))
 
     def detach(self, attachment_id):
@@ -626,6 +717,7 @@ class NativeAdapter:
                           expected_prompt=None, completion_marker=None):
         if attachment_id:
             a = self._attachment(attachment_id, write=True)
+            if session is not None and session != a['session']: fail('attachment_mismatch')
             session = a['session']
             token = 'attachment:' + attachment_id
             prompt = a['context']['current_line']
@@ -662,14 +754,15 @@ class NativeAdapter:
                     api_capabilities=probe_capabilities(self.app), api_probe='attribute_presence_only',
                     adapter_sha256=SCRIPT_SHA256,
                     securecrt_tabs=self.app.GetTabCount(), max_active_captures=16,
+                    active_captures=len(self.captures),
                     capabilities=['session_leases','screen_tokens','bounded_poll','interrupt','delivery_evidence',
-                                  'ack_fresh_view','persistent_ndjson','poll_bulk','attachments','prepare_and_begin','per_session_capture'],
+                                  'ack_fresh_view','persistent_ndjson','poll_bulk','attachments','prepare_and_begin','checked_begin','per_session_capture'],
                     unresolved=self.unresolved, unresolved_sessions=list(self.unresolved_sessions.values()),
                     metrics=self.metrics, native_quiet_wait_max_ms=1000, native_keyboard_lock=False)
 
 
 METHODS = ('ping', 'list_sessions', 'read_screen', 'focus_session', 'begin', 'poll',
-           'end', 'interrupt', 'acknowledge_idle', 'send_text', 'attach', 'heartbeat', 'detach', 'prepare_and_begin', 'poll_bulk', 'stream_write')
+           'end', 'interrupt', 'acknowledge_idle', 'send_text', 'attach', 'heartbeat', 'detach', 'prepare_and_begin', 'checked_begin', 'poll_bulk', 'stream_write')
 
 
 def handle_request(adapter, request, token):

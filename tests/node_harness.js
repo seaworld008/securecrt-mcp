@@ -345,12 +345,13 @@ class FakeBridge {
       };
     if (name === "read_screen")
       return {
+        session: p.session,
         text: "test output\nuser$ ",
         current_line: this.currentLine || "user$",
         screen_token: "test-token",
       };
     if (name === "attach") {
-      const id = "fake-attachment-" + crypto.randomUUID();
+      const id = p.session.split("/")[0] + "/attachment/" + crypto.randomUUID();
       this.bindings.set(id, p.session);
       return {
         attachment_id: id,

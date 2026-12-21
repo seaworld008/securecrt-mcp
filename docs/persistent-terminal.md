@@ -2,6 +2,12 @@
 
 当前安装见[一键安装](installation.md)，统一参数见[连接器](connectors.md)。Rust复用同一Engine、附件和命令缓存；Windows采用JScript文件IPC，Mac只有最小Python原生层，客户端/工具均为JS/Rust。
 
+## 长时间排查
+
+先在同一 MCP 连接读取 `connector_doctor`，保留 `engine_ref` 和有效限制。跨 CLI 调用时可显式启动下方 daemon。每次新建 `serve` 都会创建独立的操作台账。换进程后原有标识可能查不到，不能推断命令未发。
+
+发现标识空闲约 120 秒，已绑定附件空闲约 600 秒，屏幕令牌与身份核验各有最长约 30 秒的有效期。使用原附件的 `connector_heartbeat` 维持正在排查的目标。它不会延长屏幕令牌，更不能证明身份没变。长任务在受限采集过程中续期。输出过期后保留防重台账。见[跳板核验、超时与分页](operations.md)。
+
 ## 已登录桌面 Tab
 
 `connector_list`确认目标 → `connector_open`显式绑定 → 多次`connector_exec`或一次`connector_exec_batch` → `connector_read`分页 → `connector_close`。

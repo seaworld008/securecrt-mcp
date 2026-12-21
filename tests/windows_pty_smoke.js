@@ -17,7 +17,18 @@ async function run(binary){
   try{
    sid=(await client.tool("connector_stream_open",{backend:"openssh",target:"local-pty.fixture",mode:"pty",rows:24,cols:80})).session_id;
    const deadline=Date.now()+10000;while(!text.includes("LOCAL_PTY_READY")){const r=await read();assert(r.state!=="completed","local fixture exited: "+text);assert(Date.now()<deadline,"local ConPTY blocked before console output: "+text);}
-   if(!enabled){const denied=await client.tool("connector_stream_write",{session_id:sid,text:"MUST_NOT_SEND",append_enter:true},true);assert(/interactive raw input disabled/.test(JSON.stringify(denied)));continue;}
+   if(!enabled){
+    const denied=await client.tool("connector_stream_write",{session_id:sid,text:"MUST_NOT_SEND",append_enter:true},true);
+    assert.match(denied.error.message,/interactive raw input disabled/);
+    assert.equal(denied.error.data.error_code,"policy_rejected");
+    assert.equal(denied.error.data.field,"allow_raw_send");
+    assert.equal(denied.error.data.sent,false);
+    assert(!JSON.stringify(denied).includes("MUST_NOT_SEND"));
+    const before=await read();
+    assert.equal(before.state,"running");
+    assert(!text.includes("MUST_NOT_SEND"));
+    continue;
+   }
    const resized=await client.tool("connector_resize",{session_id:sid,rows:40,cols:120});assert(resized.resized);
    assert((await client.tool("connector_stream_write",{session_id:sid,text:"UTF8_中文",append_enter:true})).sent);
    const until=Date.now()+10000;while(!text.includes("LOCAL_PTY_INPUT:UTF8_中文")){await read();assert(Date.now()<until,"native ConPTY Unicode round trip failed");}

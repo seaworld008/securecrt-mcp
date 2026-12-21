@@ -7,6 +7,14 @@ for the local comparison, original budgets and platform limits.
 
 ## Reading current connector metrics
 
+The [0.7.0 acceptance report and English summary](acceptance/operations-2026-12-21.md) include local Windows measurements, the interrupted baseline, pressure results and limitations. Use [the redacted data](acceptance/operations-2026-12-21.json) for per-run percentiles and resource trends. WSH with four busy hosts and mocked terminal APIs is a separate workload.
+
+The [isolation procedures](testing.md) separate three measurements. A TCP double measures the compiled service without a terminal. The file-IPC load uses two clients and four separate simulated hosts. The Windows loopback lab uses actual SecureCRT tabs and JScript with a synthetic RAW responder. It includes SDK, IPC, terminal rendering and local socket costs. It provides no estimate of SSH handshake, business network or real remote execution time.
+
+The loopback lab measures each request from the caller and reports nearest-rank P50, P95, P99 and maximum. The responder timestamps receipt and reply separately. Do not add or subtract independent percentiles. Keep the authorized 2,500-line comparison within the same 10-second capture deadline. Opt-in native logging creates a private temporary file and is reported separately from the default path.
+
+The operation ledger intentionally grows with distinct operation IDs up to its hard limit. Compare retained outputs, queues, native captures, pending files, handles, threads, CPU time and memory alongside that count. A stable queue alone cannot rule out a leak. Use actual elapsed time and separate quick loops from long soaks.
+
 `connector_metrics` is a local snapshot. Its top-level counts cover all loaded
 backends. For a useful latency comparison, use the same terminal, capture path,
 workload, output budget and retention window.

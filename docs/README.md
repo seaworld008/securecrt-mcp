@@ -9,6 +9,8 @@
 | 判断是否适合我的平台 | [项目概览](../README.md)、[支持矩阵](support-matrix.md)、[运行时支持策略](support-policy.md) |
 | 安装并接入 AI 客户端 | [复制安装提示词](agent-setup.md#中文提示词) → [安装说明](installation.md) → [Codex](clients/codex.md)（[English](clients/codex.en.md)）或 [Claude Code / Desktop](clients/claude.md) |
 | 日常使用会话 | [Agent 工作流](agent-usage.md)、[连接器工具](connectors.md)、[持久终端调用](persistent-terminal.md)、[CLI / JS / PowerShell](clients/command-line.md) |
+| 排查跳板、长任务和传输 | [跳板运维与回执恢复](operations.md) · [English](operations.en.md)，包含六项新工具、适用后端、时限与分页示例 |
+| 查看 0.7.0 的效果与边界 | [Windows 实测、压力和失败复盘](acceptance/operations-2026-12-21.md) · [脱敏指标](acceptance/operations-2026-12-21.json) · [项目主页](https://seaworld008.github.io/securecrt-mcp/) |
 | 升级已有安装 | [安装说明：升级](installation.md#upgrade)、[排障](troubleshooting.md)；保留策略与令牌，并重新加载桥接 |
 | 排查问题 | [排障](troubleshooting.md)、[支持策略](support-policy.md)、[API 兼容性](api-compatibility.md) |
 | 理解安全边界或报告漏洞 | [安全模型](security-model.md)、[漏洞报告](../SECURITY.md) |
@@ -24,4 +26,4 @@
 
 **开发与维护：** 根目录 `AGENTS.md` → [贡献指南](../CONTRIBUTING.md) → [Agent 维护指南](agent-maintenance.md) → 相关架构与契约 → [开发测试](testing.md) → 适用的验收与发布规则。
 
-公开 v0.5.2 的源码早于当前安装器；v0.5.3 发布当前 main。[安装说明](installation.md)列出发布来源、当前 main 构建和 CI artifact 核对方法。历史验收记录仅证明其中记载的源码、摘要和环境，不能代表当前 main，也不能代表所有看似兼容的设备。
+[0.7.0 升级要点](releases/0.7.0.md)覆盖便携脚本导出和旧 JS 助手迁移。先按[安装说明](installation.md)核对来源、二进制摘要、加载脚本和客户端工具列表。历史验收记录只涵盖记录中的构建与环境。

@@ -16,23 +16,27 @@ public static class McpProcessLevel {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr proc,uint access,out IntPtr token);
     [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token,int kind,out uint value,int size,out int count);
-    public static bool IsElevated(int pid){
+    public static bool? IsElevated(int pid){
         var proc=OpenProcess(0x1000,false,pid);
-        if(proc==IntPtr.Zero)return false;
+        if(proc==IntPtr.Zero)return null;
         try {
             IntPtr token;
-            if(!OpenProcessToken(proc,8,out token))return false;
+            if(!OpenProcessToken(proc,8,out token))return null;
             try {
                 uint level;int n;
-                return GetTokenInformation(token,20,out level,4,out n) && n==4 && level!=0;
+                if(!GetTokenInformation(token,20,out level,4,out n) || n!=4)return null;
+                return level!=0;
             }finally{CloseHandle(token);}
         }finally{CloseHandle(proc);}
     }
 }
 '@
         }
-        return (![McpProcessLevel]::IsElevated($PID) -and [McpProcessLevel]::IsElevated($processId))
-    } catch {return $false}
+        $client = [McpProcessLevel]::IsElevated($PID)
+        $hostLevel = [McpProcessLevel]::IsElevated($processId)
+        if ($null -eq $client -or $null -eq $hostLevel) { return $null }
+        return (!$client -and $hostLevel)
+    } catch {return $null}
 }
 function Add-Terminal([string]$backend,[string]$file,[string]$source,[int]$processId=0) {
     if (!$file) { return }
@@ -56,7 +60,7 @@ function Add-Terminal([string]$backend,[string]$file,[string]$source,[int]$proce
             $found=Get-Process -Id $processId -ErrorAction Stop
             if ($found.Path -ine $item.FullName) {return}
             $birth=$found.StartTime.ToUniversalTime().Ticks.ToString()
-            $title=$found.MainWindowTitle
+            if ($env:MCP_FIND_TITLES -eq '1') { $title=$found.MainWindowTitle }
         }
         $seen[$key]=$true
         $results.Add([ordered]@{
@@ -69,9 +73,19 @@ function Add-Terminal([string]$backend,[string]$file,[string]$source,[int]$proce
 foreach ($backend in @('securecrt','xshell')) {
     if ($env:MCP_FIND_BACKEND -and $env:MCP_FIND_BACKEND -ne $backend) { continue }
     $name = if ($backend -eq 'securecrt') {'SecureCRT'} else {'Xshell'}
+    if ($McpDiagnosticOnly) {
+        # Never read titles, command lines, saved profiles or executable paths for MCP diagnostics.
+        $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
+        foreach ($proc in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+            if ($proc.SessionId -ne $session) {continue}
+            $results.Add([ordered]@{backend=$backend;pid=$proc.Id;elevated_above_client=(Test-ElevatedTerminal $proc.Id)})
+        }
+        continue
+    }
     $explicitPath=if ($backend -eq 'securecrt') {$env:SECURECRT_MCP_SECURECRT_EXE} else {$env:SECURECRT_MCP_XSHELL_EXE}
     if ($env:MCP_FIND_PATH) {$explicitPath=$env:MCP_FIND_PATH}
     if ($explicitPath) { Add-Terminal $backend $explicitPath 'explicit' }
+    if ($explicitPath -and $env:MCP_FIND_FRESH -eq '1') { continue }
     $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
     foreach ($proc in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
         if ($proc.SessionId -ne $session) {continue}

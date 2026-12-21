@@ -1082,6 +1082,144 @@ check("SecureCRT: 100 distinct quick captures retain exact completion and never 
   }
   assert.equal(f.state.sends.length,100);
 });
+check("SecureCRT: optional first poll retains ownership and preserves sent evidence on read failure",()=>{
+  for(const mode of ["ok","read_failure","short_deadline","not_requested"]){
+    const f=fixture("securecrt"),s=f.screens.A;
+    assert(f.adapter.capabilities().includes("initial_poll"));
+    const sid=f.call("list_sessions").result.sessions[0].id;
+    const aid=f.call("attach",{session:sid}).result.attachment_id;
+    const params={attachment_id:aid,capture_id:"first",text:"fixed",runtime_ms:mode==="short_deadline"?1000:5000,
+      completion_marker:"END",initial_poll:mode!=="not_requested"};
+    s.queue=["BEGIN","中文","END 0"];
+    if(mode==="read_failure")s.ReadString=()=>{throw Error("private fixture error");};
+    const r=f.call("prepare_and_begin",params);
+    assert.equal(r.sent,true);assert.equal(r.result.sent,true);
+    assert.equal(f.state.sends.length,1);
+    assert(f.adapter.captures.first,"no implicit release");
+    if(mode==="ok")assert.equal(r.result.initial_poll.text,"BEGIN\n中文\nEND 0\n");
+    else if(mode==="read_failure"){
+      assert.equal(r.result.initial_poll_error,true);
+      assert(!JSON.stringify(r).includes("private fixture"));
+    } else {
+      assert.equal(r.result.initial_poll,undefined);
+      assert.equal(f.call("poll_bulk",{capture_id:"first"}).result.text,"BEGIN\n中文\nEND 0\n");
+    }
+    const end=f.call("end",{capture_id:"first",confirmed_complete:mode!=="read_failure"});
+    assert.equal(end.result.unresolved,mode==="read_failure");
+  }
+});
+check("Xshell: piggyback a poll only after a positive native timing observation",()=>{
+  for (const measured of [undefined, false, true]) {
+    const f=fixture("xshell"),s=f.screens.A;
+    assert(f.adapter.capabilities().includes("initial_poll"));
+    assert(!f.adapter.capabilities().includes("checked_begin"));
+    const sid=f.call("list_sessions").result.sessions[0].id;
+    const aid=f.call("attach",{session:sid}).result.attachment_id;
+    if(measured!==undefined) {
+      s.WaitForStrings=(_,ms)=>{if(measured)now+=ms;return 0;};
+      f.adapter.probeXshellWait(s);
+      assert.equal(f.adapter.xshellShortWait,measured);
+    }
+    const send=s.Send.bind(s);
+    s.Send=text=>{send(text);s.lines[100]="user$ ";s.lines[101]="BEGIN";s.lines[102]="value";s.lines[103]="END 0";s.CurrentRow=104;};
+    const begin=f.call("prepare_and_begin",{attachment_id:aid,capture_id:"first",text:"fixed",
+      runtime_ms:5000,completion_marker:"END",initial_poll:true});
+    assert.equal(begin.sent,true);
+    assert.equal(f.state.sends.length,1);
+    assert.equal(!!begin.result.initial_poll,measured===true);
+    const poll=begin.result.initial_poll||f.call("poll_bulk",{capture_id:"first"}).result;
+    assert(poll.text.replaceAll("\r","").includes("BEGIN\nvalue\nEND 0\n"));
+    assert(f.adapter.captures.first);
+    assert.equal(f.call("end",{capture_id:"first",confirmed_complete:true}).result.unresolved,false);
+  }
+});
+check("SecureCRT: reuse exact single-width prefix only, never synthesize prompt padding or slice wide text",()=>{
+  for (const line of ["user$ ","中文$ ","user$"]) {
+    const f=fixture("securecrt"),s=f.screens.A;
+    s.line=line;s.CurrentColumn=7;
+    const sid=f.call("list_sessions").result.sessions[0].id;
+    const aid=f.call("attach",{session:sid}).result.attachment_id;
+    const read=s.Get2.bind(s);
+    let prefixes=0,full=0;
+    s.Get2=(r,c,last,col)=>{
+      if(col===6){prefixes++;return line.trimEnd()+" ";}
+      if(col===s.Columns)full++;
+      return read(r,c,last,col);
+    };
+    const result=f.call("prepare_and_begin",{session:sid,attachment_id:aid,capture_id:"sample",
+      text:"fixed",runtime_ms:3000,completion_marker:"END"});
+    assert.equal(result.sent,true);
+    assert(full>=2,"final live sample after ownership fence is mandatory");
+    assert.equal(prefixes,line==="user$ "?0:1);
+    assert.equal(f.adapter.captures.sample.anchor,line.trimEnd()+" ");
+  }
+});
+check("SecureCRT: an idle sweep shares only the tab count and revokes a disconnected native reference",()=>{
+  const f=fixture("securecrt");
+  const [first,second]=f.call("list_sessions").result.sessions;
+  let calls=0;
+  f.host.GetTabCount=()=>{calls++;return f.tabs.length;};
+  now+=205;f.adapter.maintain();
+  assert.equal(calls,1);
+  assert(f.adapter.sessions[first.id] && f.adapter.sessions[second.id]);
+  f.tabs[1].Session.Connected=false;
+  now+=205;f.adapter.maintain();
+  assert.equal(calls,2);
+  assert(f.adapter.sessions[first.id] && !f.adapter.sessions[second.id]);
+  f.tabs[1].Session.Connected=true;
+  assert.notEqual(f.call("list_sessions").result.sessions[1].id,second.id);
+  assert.equal(f.state.sends.length,0);
+});
+check("SecureCRT: final sample follows durable ownership and covers concurrent typing",()=>{
+  const f=fixture("securecrt"),sid=f.call("list_sessions").result.sessions[0].id;
+  const aid=f.call("attach",{session:sid}).result.attachment_id;
+  f.adapter.hostRecord=()=>{assert(f.adapter.captures.t);f.screens.A.line="user$ typing";};
+  const r=f.call("prepare_and_begin",{attachment_id:aid,capture_id:"t",text:"fixed",runtime_ms:5000});
+  assert(!r.ok && r.sent===false);assert(!f.state.sends.length);
+  assert.equal(Object.keys(f.adapter.captures).length,0);
+});
+check("SecureCRT: delivered frame pump needs full evidence and never releases before end",()=>{
+  for(const mode of ["complete","missing-begin","incomplete","lost","failure"]) {
+    const f=fixture("securecrt"),s=f.screens.A;
+    const sid=f.call("list_sessions").result.sessions[0].id;
+    const aid=f.call("attach",{session:sid}).result.attachment_id;
+    const key="a".repeat(32), marker="MCP_END_"+key;
+    s.queue=[mode==="missing-begin"?"other":"MCP_BEGIN_"+key,"line",marker+" 0"];
+    const result=f.call("prepare_and_begin",{attachment_id:aid,capture_id:"owned",text:"fixed",
+      runtime_ms:30000,completion_marker:marker,initial_poll:true}).result;
+    assert(result.initial_poll.text);
+    if(mode==="incomplete")result.initial_poll.capture_may_be_incomplete=true;
+    let pumps=0;
+    f.adapter.pumpPrompt=()=>{pumps++;if(mode==="failure")throw Error("unavailable");};
+    s.line="";s.CurrentColumn=1;
+    f.adapter.pumpDeliveredFrame(result);
+    f.adapter.pumpDeliveredFrame(result);
+    assert(f.adapter.captures.owned);
+    assert.equal(pumps,["missing-begin","incomplete"].includes(mode)?0:1);
+    assert.equal(f.state.sends.length,1);
+    if(mode==="lost") {
+      now+=11000;f.adapter.maintain();
+      assert(f.adapter.unresolved[sid],"still quarantined after a lost response");
+    } else {
+      const released=f.call("end",{capture_id:"owned",confirmed_complete:["complete","failure"].includes(mode)});
+      assert.equal(released.result.unresolved,mode!=="complete");
+      assert.equal(pumps,["missing-begin","incomplete"].includes(mode)?0:1);
+    }
+  }
+});
+for(const backend of ["securecrt","xshell"])check(backend+": active capture polls renew a lease past idle expiry, watchdog still wins",()=>{
+  const f=fixture(backend),session=f.call("list_sessions").result.sessions[0].id;
+  const attachment_id=f.call("attach",{session}).result.attachment_id;
+  assert(f.call("prepare_and_begin",{session,attachment_id,capture_id:"active",text:"fixed",runtime_ms:720000}).ok);
+  for(let i=0;i<125;i++) {
+    now+=5000;
+    assert(f.call("poll_bulk",{capture_id:"active",max_reads:1}).ok);
+  }
+  assert(f.call("heartbeat",{attachment_id}).ok);
+  now+=11000;f.adapter.maintain();
+  assert(f.adapter.unresolved[session]);
+  assert.equal(f.state.sends.length,1);
+});
 check("SecureCRT: delayed end keeps BEGIN/body across empty native timeout", () => {
   const f=fixture("securecrt"),s=f.screens.A;
   const sid=f.call("list_sessions").result.sessions[0].id;
@@ -1220,11 +1358,20 @@ for (const backend of ["securecrt", "xshell"]) check(
       FileExists(p) {
         return files.has(p);
       },
+      GetFile(p) {
+        return { Attributes: p===this.linked ? 1024 : 0 };
+      },
       CreateFolder(p) {
         if (folders.has(p)) throw Error("exists");
         folders.add(p);
       },
       OpenTextFile(p, mode, create) {
+        if(mode===1) {
+          assert.equal(create,false);
+          assert(p.endsWith("owner.json") && files.has(p));
+          return {Read:n=>files.get(p).slice(0,n), Close(){}};
+        }
+        assert.equal(mode,8,"the lease cannot truncate a pre-existing file");
         if (held.has(p)) throw Error("permission denied");
         if (!create && !files.has(p)) throw Error("missing");
         files.set(p, "");
@@ -1238,7 +1385,8 @@ for (const backend of ["securecrt", "xshell"]) check(
       GetFolder() {
         return { Attributes: 0, SubFolders: { Count: 0 }, Files: { Count: 1 } };
       },
-      CreateTextFile(p) {
+      CreateTextFile(p,overwrite) {
+        assert.equal(overwrite,false,"publish exclusively");
         return {
           Write(v) {
             files.set(p, v);
@@ -1267,6 +1415,12 @@ for (const backend of ["securecrt", "xshell"]) check(
         bridge_instance: "first",
       });
       assert.equal(typeof owner.owner, "string");
+      for (const linked of [owner.owner,owner.leasePath]) {
+        fso.linked=linked;
+        assert.throws(()=>ctx.mcpHostRecord(fso,owner,{instance:"first",captures:{},unresolved:{}},true),/unsafe_path/);
+        assert.equal(held.size,0);
+      }
+      fso.linked=null;
       assert.equal(held.size,0,"native Cancel must not retain a lifetime COM stream");
       assert.equal(
         ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
@@ -1305,9 +1459,17 @@ for (const backend of ["securecrt", "xshell"]) check(
       paused.capture_count=0;paused.unresolved_count=1;files.set(owner.owner,JSON.stringify(paused));
       assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc",backend,{runtime:{host_pid:123},bridge_instance:"uncertain"}),false);
       paused.unresolved_count=0;files.set(owner.owner,JSON.stringify(paused));
+      assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc",backend,{runtime:{host_pid:123},bridge_instance:"stale-only"}),false,
+        "a stalled idle-looking generation must not be replaced from elapsed time alone");
+      const receipt=owner.owner.replace("owner.json","legacy-stop.json");
+      const exact={confirmed_script_stopped:true,confirmed_idle:true,bridge_instance:"first",host_pid:123,
+        adapter_sha256:"source",previous_last_poll_ms:paused.last_poll_ms,expires_ms:now+60000};
+      files.set(receipt,JSON.stringify({...exact,previous_last_poll_ms:paused.last_poll_ms-1}));
+      assert.equal(ctx.mcpClaimHost(fso,"C:\\ipc",backend,{runtime:{host_pid:123},bridge_instance:"moved",adapter_sha256:"source"}),false);
+      files.set(receipt,JSON.stringify(exact));
       const restarted = ctx.mcpClaimHost(fso, "C:\\ipc", backend, {
         runtime: { host_pid: 123 },
-        bridge_instance: "restarted",
+        bridge_instance: "restarted", adapter_sha256:"source",
       });
       assert.equal(
         JSON.parse(files.get(restarted.owner)).bridge_instance,
@@ -1439,6 +1601,131 @@ check("Xshell session logging preserves escaped paths, user logging and encoding
   assert.equal(ended.result.unresolved,true);assert.equal(session.Logging,true);assert.equal(actual,"C:\\operator\\new.log");
   assert.deepEqual(calls,["start","stop","start"]);
 });
+check("large pending blocks use a byte counter and a cursor, never repeated full suffix encoding",()=>{
+  const f=fixture("securecrt"), s=f.screens.A;
+  const session=f.call("list_sessions").result.sessions[0].id;
+  const attachment_id=f.call("attach",{session}).result.attachment_id;
+  assert(f.call("prepare_and_begin",{session,attachment_id,capture_id:"linear",completion_marker:"END",text:"printf test",runtime_ms:10000}).ok);
+  const line="abc😀中".repeat(100000);
+  s.queue=[line,"END 0"];
+  const size=ctx.mcpSize;
+  let scanned=0, text="";
+  ctx.mcpSize=v=>{scanned+=v.length;return size(v);};
+  try {
+    for(let i=0;i<100 && !text.endsWith("END 0\n");i++) {
+      const r=f.call("poll_bulk",{capture_id:"linear"}).result;
+      assert(r.pending_bytes>=0 && !r.overflow);
+      text+=r.text;
+    }
+  } finally {ctx.mcpSize=size;}
+  assert.equal(text,line+"\nEND 0\n");
+  assert(scanned<text.length*5);
+});
+
+check("bounded ASCII owner records close their handles and replies never replace an existing file",()=>{
+  let record=ctx.mcpJson({bridge_instance:"fixture",label:"中文"}),closes=0;
+  const fso={OpenTextFile(name,mode,create,charset){
+    assert.equal(mode,1);assert.equal(create,false);assert.equal(charset,0);
+    return {Read(n){assert.equal(n,8193);return record.slice(0,n);},Close(){closes++;}};
+  }};
+  assert.equal(ctx.mcpReadOwner(fso,"owner").label,"中文");
+  for(const malformed of ["{"," ".repeat(8200),'{"bridge_instance":"非 ASCII"}']){
+    record=malformed;
+    assert.throws(()=>ctx.mcpReadOwner(fso,"owner"));
+  }
+  assert.equal(closes,4);
+  const files=new Map([["reply","original"]]);
+  Object.assign(fso,{
+    CreateTextFile(name,overwrite){
+      assert(!overwrite);
+      return {Write:data=>files.set(name,data),Close(){}};
+    },
+    FileExists:name=>files.has(name),
+    MoveFile(src,dest){if(files.has(dest))throw Error("already exists");files.set(dest,files.get(src));files.delete(src);},
+    DeleteFile(name){assert.notEqual(name,"reply");files.delete(name);},
+  });
+  assert.equal(ctx.mcpWriteJson(fso,"reply",{ok:true},true),false);
+  assert.equal(files.get("reply"),"original");
+  assert.equal(files.size,1);
+});
+check("a disappearing read-only request during claim cannot crash or dispatch",()=>{
+  const read=ctx.mcpReadUtf8;
+  let exists=true;
+  ctx.mcpReadUtf8=()=>'{"id":"test"}';
+  try {
+    const fso={FileExists:()=>exists,GetFile:()=>({Size:20,Attributes:0}),DeleteFile:()=>{exists=false;throw Error("gone");}};
+    assert.equal(ctx.mcpClaimRequest(fso,"fixture"),null);
+  } finally {ctx.mcpReadUtf8=read;}
+});
+
+check("checked sends consume the exact owner's frame and reject same-prompt history changes", () => {
+  const f=fixture("securecrt"), screen=f.screens.A;
+  const session=f.call("list_sessions").result.sessions[0].id;
+  const attachment_id=f.call("attach",{session}).result.attachment_id;
+  const send=(capture_id,guard)=>f.call("checked_begin",{session,attachment_id,guard,capture_id,
+    text:"printf isolated",completion_marker:"END",runtime_ms:5000});
+  const token=()=>f.call("read_screen",{session}).result.screen_token;
+  const finish=(capture_id)=>{
+    screen.queue=["END 0"];
+    assert(f.call("poll_bulk",{capture_id}).ok);
+    return f.call("end",{capture_id,confirmed_complete:true}).result;
+  };
+  const probe=id=>{
+    assert(send(id,{screen_token:token()}).result.checked);
+    assert(finish(id).verification_ready);
+  };
+  const old=token();
+  screen.lines[2]="changed";
+  assert.equal(send("stale",{screen_token:old}).sent,false);
+  const other=f.call("read_screen",{session},"other").result.screen_token;
+  assert.equal(send("owner",{screen_token:other}).sent,false);
+  assert.equal(f.state.sends.length,0);
+  probe("one");
+  screen.lines[2]="new host with identical prompt";
+  assert.equal(send("changed",{verification_id:"one"}).sent,false);
+  probe("two");
+  assert(send("allowed",{verification_id:"two"}).result.checked);
+  finish("allowed");
+  assert.equal(send("reused",{verification_id:"two"}).sent,false);
+  probe("three");
+  now+=30001;
+  assert.equal(send("expired",{verification_id:"three"}).sent,false);
+  assert.equal(f.state.sends.length,4);
+});
+
+for(const backend of ["securecrt","xshell"]) check(backend+": independent discovery, attachment, sleep and clock boundaries",()=>{
+  const f=fixture(backend), list=()=>f.call("list_sessions").result.sessions[0].id;
+  const retired=list();
+  now+=120001;
+  assert(!f.call("attach",{session:retired}).ok);
+  const session=list();
+  assert.notEqual(session,retired);
+  const attachment_id=f.call("attach",{session}).result.attachment_id;
+  for(let i=0;i<12;i++) {
+    now+=60000;
+    assert(f.call("heartbeat",{attachment_id}).ok);
+  }
+  f.call("read_screen",{session});
+  now-=1;
+  assert(!f.call("heartbeat",{attachment_id}).ok);
+  assert.equal(Object.keys(f.adapter.tokens).length,0);
+  const fresh=f.call("attach",{session:list()}).result.attachment_id;
+  now+=600001;
+  assert(!f.call("heartbeat",{attachment_id:fresh}).ok);
+  assert.equal(f.state.sends.length,0);
+});
+
+check("Xshell never substitutes the selected tab or claims strong tab continuity",()=>{
+  const f=fixture("xshell"), session=f.call("list_sessions").result.sessions[0].id;
+  const attachment_id=f.call("attach",{session}).result.attachment_id;
+  const p={attachment_id,session,capture_id:"selected",runtime_ms:10000,text:"printf isolated"};
+  f.state.selected="B";
+  assert.equal(f.call("prepare_and_begin",p).sent,false);
+  assert.equal(f.state.selected,"B");
+  assert.equal(f.call("checked_begin",p).sent,false);
+  assert.equal(f.state.sends.length,0);
+});
+
 console.log(
   "PASS: " +
     passed +

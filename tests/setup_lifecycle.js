@@ -24,7 +24,8 @@ async function run(binary) {
   const a = path.join(app, win ? "mcp-securecrt.js" : "mcp-securecrt.py");
   const b = path.join(app, "xshell-scripts", "mcp-xshell.js");
   const files = [installed, receipt, config, a, path.join(app, "config.toml"), path.join(app, "bridge.json")];
-  if (win) files.push(b, path.join(app, "xshell_bridge.json"), path.join(app, "entries.json"));
+  if (win) files.push(b, path.join(app, "xshell_bridge.json"), path.join(app, "entries.json"),
+    path.join(app, "stop-securecrt.cmd"), path.join(app, "stop-xshell.cmd"));
   const fingerprint = () => files.map(f => [hash(f), fs.statSync(f).mtimeMs]);
   try {
     fs.mkdirSync(codex);
@@ -98,6 +99,9 @@ async function run(binary) {
       assert.deepEqual(links.map(f=>hash(path.join(shortcuts,f))),before,"duplicate menu links");
       assert.deepEqual(files.map(hash), initial.map(v=>v[0]));
       for(const backend of ["securecrt","xshell"]) {
+        const stop=fs.readFileSync(path.join(app,"stop-"+backend+".cmd"),"utf8");
+        assert(stop.includes("choice /c YN") && stop.includes("stop-native-host --backend "+backend+" --choose --confirmed-idle"));
+        assert(stop.includes("%~dp0bin\\securecrt-mcp.exe"));
         const cmd=path.join(app,"start-"+backend+".cmd");
         assert(fs.readFileSync(cmd,"utf8").includes("start --backend "+backend));
         // The direct CLI refuses a tampered entry without starting or discovering a GUI.

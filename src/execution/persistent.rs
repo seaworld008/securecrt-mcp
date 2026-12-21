@@ -43,56 +43,122 @@ impl CaptureStats {
 
 #[derive(Default)]
 pub(super) struct TerminalState {
-    attachments: HashMap<String, Value>,
-    batches: HashMap<String, (String, Value)>,
+    attachments: HashMap<String, (Instant, Value)>,
+    pub(super) batches: HashMap<String, (String, Value)>,
 }
 impl Engine {
-    fn attachment_cache_key(id: &str) -> &str {
-        id.rsplit_once('/').map_or(id, |(_, local)| local)
-    }
-
-    async fn attachment_value(&self, id: &str) -> Result<Value> {
-        let key = Self::attachment_cache_key(id);
+    pub(super) async fn attachment_value(&self, id: &str) -> Result<Value> {
         let terminal = self.terminal.lock().await;
-        terminal
+        let (last, value) = terminal
             .attachments
             .get(id)
-            .or_else(|| terminal.attachments.get(key))
-            .cloned()
-            .context("stale_attachment: attach using this persistent MCP/daemon instance")
+            .context("stale_attachment: use the exact handle from this MCP/daemon instance")?;
+        if last.elapsed() < Duration::from_secs(600) {
+            return Ok(value.clone());
+        }
+        drop(terminal);
+        // The native host is the final authority. A missing or suspended
+        // clock at that host cannot extend a locally expired idle lease.
+        self.clean_attachments().await;
+        self.terminal
+            .lock()
+            .await
+            .attachments
+            .get(id)
+            .map(|(_, v)| v.clone())
+            .context("stale_attachment: idle lease elapsed")
+    }
+
+    pub(super) async fn touch_attachment(&self, id: &str) {
+        if let Some((renewed, _)) = self.terminal.lock().await.attachments.get_mut(id) {
+            *renewed = Instant::now();
+        }
+    }
+
+    async fn clean_attachments(&self) {
+        let busy = self.inner.lock().await.busy.clone();
+        self.terminal
+            .lock()
+            .await
+            .attachments
+            .retain(|_, (last, value)| {
+                last.elapsed() < Duration::from_secs(600)
+                    || value["session"]
+                        .as_str()
+                        .is_some_and(|s| busy.contains_key(s))
+            });
     }
 
     pub async fn attach(&self, p: AttachParams) -> Result<Value> {
         ensure!(
-            self.bridge.supports_fast().await?,
-            "bridge_incompatible: upgrade and restart for attachments"
-        );
-        ensure!(
             ["shared", "exclusive", "observe"].contains(&p.mode.as_str()),
             "invalid ownership mode"
         );
-        let mut registry = self.terminal.lock().await;
+        let features = self.bridge.features_for(&p.session).await?;
         ensure!(
-            registry.attachments.len() < 128,
+            features.fast,
+            "bridge_incompatible: upgrade and restart for attachments"
+        );
+        self.clean_attachments().await;
+        ensure!(
+            self.terminal.lock().await.attachments.len() < 128,
             "attachment cache full; detach unused attachments"
         );
-        let value = self.bridge.call("attach", serde_json::to_value(p)?).await?;
+        let mut value = self
+            .bridge
+            .call("attach", serde_json::to_value(&p)?)
+            .await?;
         let id = value["attachment_id"]
             .as_str()
+            .filter(|id| !id.is_empty())
             .context("missing attachment_id")?
             .to_owned();
-        registry.attachments.insert(id, value.clone());
+        let generation = p.session.split_once('/').context("stale_session")?.0;
+        ensure!(
+            value["bridge_instance"] == generation
+                && value["session"] == p.session
+                && value["mode"] == p.mode
+                && id
+                    .split_once('/')
+                    .is_some_and(|(instance, token)| instance == generation
+                        && token.starts_with("attachment/")
+                        && token.len() > 11),
+            "target_changed: binding identity or ownership mismatch"
+        );
+        value["host_pid"] = json!(features.host_pid);
+        value["checked_begin"] = json!(features.checked_begin);
+        let mut registry = self.terminal.lock().await;
+        ensure!(
+            !registry.attachments.contains_key(&id),
+            "target_changed: reused attachment identity"
+        );
+        if registry.attachments.len() >= 128 {
+            drop(registry);
+            let _ = self
+                .bridge
+                .call("detach", json!({"attachment_id":id}))
+                .await;
+            anyhow::bail!("attachment cache full; detach unused attachments");
+        }
+        registry
+            .attachments
+            .insert(id, (Instant::now(), value.clone()));
         Ok(value)
     }
+
     pub async fn detach(&self, id: &str) -> Result<Value> {
+        let attachment = self.attachment_value(id).await?;
+        let session = attachment["session"].as_str().context("stale_attachment")?;
+        ensure!(
+            !self.inner.lock().await.busy.contains_key(session),
+            "busy/unresolved: inspect the original receipt before release"
+        );
         let result = self
             .bridge
             .call("detach", json!({"attachment_id":id}))
             .await;
-        // Explicitly forget an unusable local handle even if the native lease expired.
-        let mut terminal = self.terminal.lock().await;
-        terminal.attachments.remove(id);
-        terminal.attachments.remove(Self::attachment_cache_key(id));
+        // Explicit close forgets only this exact local binding, including an expired lease.
+        self.terminal.lock().await.attachments.remove(id);
         result
     }
 
@@ -105,19 +171,47 @@ impl Engine {
     }
 
     pub async fn inspect_screen(&self, session: &str) -> Result<Value> {
+        let started = Instant::now();
         let mut screen = self
             .bridge
             .call("read_screen", json!({"session": session}))
             .await?;
+        ensure!(
+            screen["session"] == session,
+            "target_changed: different screen identity"
+        );
+        if screen["probe_frame_unchanged"] == false {
+            self.inner
+                .lock()
+                .await
+                .invalidate_proofs(session, started, "observed_frame_change");
+        }
         self.inspect_completion(session, &mut screen).await;
         Ok(screen)
     }
 
     pub async fn attachment_heartbeat(&self, id: &str) -> Result<Value> {
-        self.attachment_value(id).await?;
-        self.bridge
+        let attachment = self.attachment_value(id).await?;
+        let started = Instant::now();
+        let response = self
+            .bridge
             .call("heartbeat", json!({"attachment_id": id}))
-            .await
+            .await?;
+        ensure!(
+            response["session"] == attachment["session"] && response["attachment_id"] == id,
+            "target_changed: heartbeat identity mismatch"
+        );
+        if response["context_unchanged"] == false {
+            if let Some(session) = response["session"].as_str() {
+                self.inner.lock().await.invalidate_proofs(
+                    session,
+                    started,
+                    "observed_input_change",
+                );
+            }
+        }
+        self.touch_attachment(id).await;
+        Ok(response)
     }
 
     pub async fn attachment_acknowledge(
@@ -176,11 +270,13 @@ impl Engine {
     /// Local retained receipts only. Do not enumerate tabs, poll native screens,
     /// renew attachments, or expose arbitrary labels supplied by a bridge.
     pub async fn desktop_metrics(&self, backend: &str) -> Value {
+        self.clean_attachments().await;
         let (attachments, batches) = {
             let terminal = self.terminal.lock().await;
             (terminal.attachments.len(), terminal.batches.len())
         };
-        let registry = self.inner.lock().await;
+        let mut registry = self.inner.lock().await;
+        registry.expire(self.config.bridge.job_retention_sec);
         let jobs = &registry.jobs;
         let count = |state| jobs.values().filter(|job| job.state == state).count();
         let mut captures = std::collections::BTreeMap::<&str, CaptureStats>::new();
@@ -201,7 +297,7 @@ impl Engine {
             .collect();
         json!({
             "backend": backend, "sessions": attachments, "batches": batches,
-            "commands": jobs.len(), "operations": registry.operations.len(),
+            "commands": jobs.len(), "operations": registry.operations.len(), "expired_receipts":registry.evicted.len(),
             "completed": count(State::Completed), "unknown": count(State::Unknown),
             "active": count(State::Starting) + count(State::Running),
             "timed_out": count(State::TimedOut), "cancelled": count(State::Cancelled),
@@ -230,6 +326,49 @@ impl Engine {
         }))
     }
     pub async fn exec(&self, p: ExecParams) -> Result<Value> {
+        self.exec_guarded(p, None).await
+    }
+
+    pub(crate) async fn exec_guarded(&self, p: ExecParams, guard: Option<Guard>) -> Result<Value> {
+        let timeout = p.timeout_ms.unwrap_or(if p.mode == CaptureMode::Stream {
+            self.config.bridge.max_stream_timeout_ms.min(600000)
+        } else {
+            self.config.bridge.max_command_timeout_ms.min(30000)
+        });
+        let wait = p.wait_ms.unwrap_or(
+            timeout
+                .saturating_add(2 * self.config.bridge.request_timeout_ms)
+                .min(50000),
+        );
+        let max = p.max_bytes.unwrap_or(16384);
+        let limits = &self.config.bridge;
+        let upper = if p.mode == CaptureMode::Stream {
+            limits.max_stream_timeout_ms
+        } else {
+            limits.max_command_timeout_ms
+        };
+        let op = p.operation_id.as_deref();
+        fault::check("timeout_ms", timeout, 1000, upper, "ms", op)?;
+        fault::check("wait_ms", wait, 0, 60000, "ms", op)?;
+        fault::check("max_bytes", max as u64, 4, 65536, "bytes", op)?;
+        let fingerprint = format!(
+            "attachment:{}",
+            sha256_hex(serde_json::to_vec(&json!({
+            "guard":guard,"attachment":p.attachment_id,"command":p.command,"mode":p.mode,"timeout":timeout,"wait_for":p.wait_for,"expected_prompt":p.expected_prompt,"prefer_native_log":p.prefer_native_log}))?)
+        );
+        // A repeat is a local lookup even if the original window went away,
+        // its attachment expired or the feature cache has since been evicted.
+        // submit_internal repeats the check atomically with reservation.
+        if let Some(operation) = op {
+            let existing = self.inner.lock().await.operations.get(operation).cloned();
+            if let Some((id, prior)) = existing {
+                ensure!(
+                    prior == fingerprint,
+                    "operation_id conflict: parameters differ; nothing sent"
+                );
+                return self.wait_result(&id, wait, max).await;
+            }
+        }
         let a = self
             .attachment_value(&p.attachment_id)
             .await
@@ -238,24 +377,6 @@ impl Engine {
             a["mode"] != "observe",
             "observe attachment does not permit commands"
         );
-        let timeout = p.timeout_ms.unwrap_or(if p.mode == CaptureMode::Stream {
-            self.config.bridge.max_stream_timeout_ms.min(600000)
-        } else {
-            self.config.bridge.max_command_timeout_ms.min(30000)
-        });
-        let wait = p
-            .wait_ms
-            .unwrap_or((timeout + 2 * self.config.bridge.request_timeout_ms).min(50000));
-        let max = p.max_bytes.unwrap_or(16384);
-        ensure!(
-            wait <= 60000 && (4..=65536).contains(&max),
-            "invalid wait_ms/max_bytes"
-        );
-        let fingerprint = format!(
-            "attachment:{}",
-            sha256_hex(serde_json::to_vec(&json!({
-            "attachment":p.attachment_id,"command":p.command,"mode":p.mode,"timeout":timeout,"wait_for":p.wait_for,"expected_prompt":p.expected_prompt,"prefer_native_log":p.prefer_native_log}))?)
-        );
         let job = self
             .submit_internal(
                 ExecuteParams {
@@ -263,7 +384,7 @@ impl Engine {
                         .as_str()
                         .context("invalid attachment session")?
                         .into(),
-                    attachment_id: Some(p.attachment_id),
+                    attachment_id: Some(p.attachment_id.clone()),
                     screen_token: String::new(),
                     expected_prompt: p.expected_prompt.unwrap_or_default(),
                     operation_id: p.operation_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -275,8 +396,11 @@ impl Engine {
                     prefer_native_log: p.prefer_native_log,
                 },
                 Some(fingerprint),
+                guard,
+                wait,
             )
             .await?;
+        self.touch_attachment(&p.attachment_id).await;
         self.wait_result(
             job["command_id"].as_str().context("missing command_id")?,
             wait,
@@ -293,6 +417,16 @@ impl Engine {
             p.commands.iter().map(String::len).sum::<usize>() <= 32768,
             "batch input exceeds 32 KiB"
         );
+        if let Some(ms) = p.timeout_ms {
+            fault::check(
+                "timeout_ms",
+                ms,
+                1000,
+                self.config.bridge.max_command_timeout_ms,
+                "ms",
+                p.operation_id.as_deref(),
+            )?;
+        }
         let policy = p.on_error.as_deref().unwrap_or("stop");
         ensure!(
             ["stop", "continue"].contains(&policy),
@@ -398,31 +532,20 @@ impl Engine {
     pub async fn stream_read(&self, p: StreamReadParams) -> Result<Value> {
         let wait = p.wait_ms.unwrap_or(1000);
         ensure!(wait <= 60000, "invalid wait_ms");
-        let until = tokio::time::Instant::now() + Duration::from_millis(wait);
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let value = self
-                .output(OutputParams {
-                    command_id: p.command_id.clone(),
-                    cursor: p.cursor,
-                    max_bytes: p.max_bytes,
-                })
-                .await?;
-            if value["text"].as_str().is_some_and(|s| !s.is_empty())
-                || !matches!(value["state"].as_str(), Some("starting" | "running"))
-                || tokio::time::Instant::now() >= until
-            {
-                return Ok(value);
-            }
-            let _ = tokio::time::timeout_at(until, changed).await;
-        }
+        self.read_page(
+            OutputParams {
+                command_id: p.command_id,
+                cursor: p.cursor,
+                max_bytes: p.max_bytes,
+            },
+            wait,
+        )
+        .await
     }
     pub async fn stream_write(&self, p: StreamWriteParams) -> Result<Value> {
         ensure!(
             self.policy.raw_send_allowed(),
-            "interactive raw input disabled: explicitly enable allow_raw_send and client approval"
+            crate::fault::ControlDenied::RawInput
         );
         ensure!(
             !p.text.is_empty() && p.text.len() <= 8192,

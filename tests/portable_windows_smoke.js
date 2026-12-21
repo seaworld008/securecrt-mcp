@@ -228,7 +228,7 @@ async function stress(work, source, cscript, binary) {
 async function run(binary) {
   assert.equal(process.platform, "win32", "WSH smoke requires Windows");
   binary = path.resolve(binary);
-  const generated = windowsScripts(ROOT, binary),
+  const expected = windowsScripts(ROOT, binary),
     source = fs.readFileSync(
       path.join(ROOT, "bridge/windows_bridge.js"),
       "utf8",
@@ -238,6 +238,20 @@ async function run(binary) {
     work = fs.mkdtempSync(path.join(os.tmpdir(), "MCP 中文 bootstrap "));
   let primaryFailure;
   try {
+    const env = {...process.env, SECURECRT_MCP_HOME:path.join(work,"unused"),
+      CODEX_HOME:path.join(work,"unused-codex")};
+    for (const result of await Promise.all([1, 2].map(() =>
+      command(binary, ["export-portable", "--directory", work], env)))) {
+      assert.equal(result.code, 0, result.stderr);
+    }
+    assert.deepEqual(fs.readdirSync(work), ["portable"]);
+    const generated = {};
+    for (const [name, original] of Object.entries(expected)) {
+      generated[name] = fs.readFileSync(path.join(work, "portable", name));
+      assert(generated[name].equals(original), "unexpected standalone script bytes");
+    }
+    assert.notEqual((await command(binary, ["export-portable", "--directory", "relative"], env)).code, 0);
+    console.log("PASS: concurrent portable exports use the same complete pair without client setup");
     await stress(work, source, path.join(windir, "System32/cscript.exe"), binary);
     const core = path.join(work, "core.js");
     writeJScript(

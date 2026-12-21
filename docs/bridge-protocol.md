@@ -8,6 +8,10 @@ Request fields: protocol_version=2, id, token, client_id, deadline_ms, method, a
 
 For Windows file IPC, discovery and attachment IDs identify their original instance. The Rust caller retains the originating session for the lifetime of a capture and routes poll, cleanup and existing interactive requests through that session. These requests keep their existing wire fields. An absent, stale or unbound origin fails closed even if a different instance is the only one online. An unused lane can be retired once all owners and waiters have dropped it.
 
+The per-host discovery deadline also bounds the request written to disk. Current native hosts discard expired ping/list replies and expose `expired_read_probes` and `max_native_loop_gap_ms` through diagnostics. During a bounded compatibility window, the client may remove only its own late read-only probe reply after validating the protocol, request and instance. Cleanup is best effort. A stopped client, storage denial or very late legacy host can leave a file. Never treat an orphan as authority to resubmit input.
+
+Windows uses [Rust file open flags](https://doc.rust-lang.org/std/os/windows/fs/trait.OpenOptionsExt.html) with [FILE_FLAG_OPEN_REPARSE_POINT](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) and checks attributes on the opened handle before reading a bounded frame. Directory and user-account trust still matter. The idle adapter checks the owner at most 200 ms apart under normal scheduling and again on each claimed request, active capture and send. This is independent of its one-second registration refresh.
+
 A live Windows SecureCRT attachment retains the same native Tab reference across sibling renumbering. Enumeration checks the retained object's current live index, connection, caption and endpoint. The index only correlates discovery rows within that pass. An observed disconnect or identity change invalidates the handle. Sampled metadata cannot prove that a reconnect did not happen between samples.
 
 The protocol-2 envelope is the only supported bridge contract. A version or
@@ -24,16 +28,23 @@ Additions:
 | attach | Retain session owner/mode/input context; no command input; real SSH host-key fingerprint is unavailable |
 | heartbeat | Renew attachment lease, report sampled context change and unresolved status |
 | detach | Release local binding only |
-| prepare_and_begin | Atomically prepare/validate and send once; accepts a session or attachment |
+| prepare_and_begin | Prepare, validate and send once on the native thread. Manual input between sampling and Send is still possible. |
+| checked_begin | Matching SecureCRT only. A distinct method binds an authorized identity probe to a fresh frame, then a guarded send to the same owner, session, attachment and single-use post-probe frame. Missing capability fails before input. |
 | poll_bulk | Batch up to128 buffered native reads by default, bounded64KiB response chunks and explicit pending bytes |
 | stream_write | Explicit opt-in input to the owner's active capture |
 | restore_prompt | Windows capability only: explicit confirmed idle, fresh full-frame token, original expected prompt, owned completion, blank column-1 line; one Enter with a failure interlock, never replay or interrupt |
 
 ping advertises persistent_ndjson, poll_bulk, attachments, prepare_and_begin and per_session_capture, plus native-read/connection metrics. Native calls are still single-threaded; capabilities do not claim keyboard interception or raw PTY events.
 
+A matching Windows file instance may advertise `initial_poll`. For eligible waiting POSIX jobs the first bounded read can accompany the begin reply. Xshell uses this only after observing short native waits on an earlier owned capture. The first Xshell capture and slow, unsupported or unmeasured hosts keep ordinary polling. Rust still validates the current markers and requests explicit end. SecureCRT may yield to render a completed prompt while the reply is processed. Neither optimization releases ownership or clears uncertainty. Ordinary polling remains available when this optional capability is absent.
+
+The client checks protocol, request ID and the selected generation even on negative replies. A timeout before file publication or socket write can prove `sent=false`. A published request with no trustworthy reply retains unknown delivery. A cancelled waiting client cannot infer whether the remote shell accepted input. The Windows owner record survives SDK calls. Expiry alone cannot prove that a paused thread has stopped. See [manual migration](installation.en.md).
+
 Captures and unresolved states are keyed by session/capture identity, not globally. Owner checks protect active capture operations; explicit recovery after an owner exits still requires fresh inspected screen context. The native script cannot prove the current nested SSH host or all manual keystrokes.
 
 Run results distinguish sent=false (known pre-send rejection), true (delivery evidence) and null (unknown). End/interrupt/close never claim all remote processes terminated. Retention gaps and output truncation are separate from command exit status.
+
+[MCP cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation) affects the caller's request. It does not send terminal input. The local dispatcher tracks whether a TCP write or file publication became possible before cancellation. After that point, use the retained receipt and inspect the original session. Treat a missing release confirmation as `cleanup_unverified` even after a valid exit marker.
 
 Windows SecureCRT drains newline-delimited records in bounded batches. Native
 ReadString timeout returns empty after consuming unmatched input, so timeouts

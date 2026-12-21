@@ -61,6 +61,24 @@ async function run(binary) {
       assert.equal(missing.automatic_retry, false);
     }
     assert.equal(f.bridge.sent.length, before, "eviction replayed");
+    // A completion marker alone does not authorize a new command if the
+    // adapter's cleanup response is missing positive release evidence.
+    const peer=(await m.tool("connector_open",{backend:"securecrt",mode:"exec",
+      target:(await m.tool("connector_list")).securecrt[1].target})).session_id;
+    const originalMethod=f.bridge.method.bind(f.bridge);
+    f.bridge.method=async (name, params) => {
+      const value=await originalMethod(name, params);
+      if(name==="end") delete value.released;
+      return value;
+    };
+    const incomplete=await exec({session_id:peer,operation_id:"missing-release"});
+    assert.equal(incomplete.exit_code,0);
+    assert.equal(incomplete.error_code,"cleanup_unverified");
+    assert.equal(incomplete.requires_idle_ack,true);
+    const blocked=await m.tool("connector_exec",{session_id:peer,command:"printf blocked"},true);
+    assert.equal(blocked.error.data.sent,false);
+    assert.equal(f.bridge.sent.length,before+1);
+    f.bridge.method=originalMethod;
     f.bridge.fault = "no-send-evidence";
     const unknown = await exec({});
     assert.equal(unknown.state, "unknown");

@@ -2,6 +2,8 @@
 
 # 桌面客户端测试与验收规范
 
+0.7.0 的 [Windows 实测和限制](acceptance/operations-2026-12-21.md)单列了真实 SecureCRT 窗口、纯回环、WSH 和 SDK 替身。不同构建的历史验收不自动沿用。
+
 当前平台入口为 Windows Xshell/SecureCRT JScript 与 Mac SecureCRT 最小 Python 原生层。
 Mac 2026-10-09 两 Tab 完整矩阵及原生 UI 已通过，见[脱敏 Mac 回执](acceptance/mac-native-matrix-2026-10-09.md)。Windows历史回执只认证其中的确切源码；Linux桌面未进行本轮真机验收。
 模拟测试、编译和 Windows 通过均不能替代 Mac 真机证据。

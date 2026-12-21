@@ -2,7 +2,19 @@
 
 安装和更新见[一键安装](installation.md)。Windows只有`.js`入口；Mac只有单个`mcp-securecrt.py`原生层。不要向Windows安装Python/pywin32来修复当前桥接。
 
-**版本或摘要不匹配**：新包执行`install`或当前二进制执行`upgrade`，空闲时取消原脚本并选择固定入口，重启MCP并重新发现目标。文件更新不替换内存实例；普通升级不使用`init --force`。
+先运行 `connector_doctor`，按 `engine_ref` 区分 MCP 进程，按 `instance_ref` 对照同一连接的枚举。该诊断不发送终端命令。老版本缺少此工具时，使用安装包的 CLI doctor 和 `tools/list`。具体例子见[运维与回执恢复](operations.md)。
+
+| 现象 | 下一步 |
+| --- | --- |
+| `version_mismatch`、`source_mismatch`、`entry_mismatch` | 先核对安装来源、磁盘摘要和实际加载的入口。用已核验的包修复。在操作者授权且确认空闲后，正常停桥并手动加载相应入口，逐个重载原客户端。保留 SSH、令牌和审批。 |
+| `permission_denied`、`elevated_process` | 核验原窗口权限。管理员窗口由操作者手动加载。不要自动提权、调整 ACL 或改选其他窗口。 |
+| `partial`、`probe_timeout`、`heartbeat_expired`、`clock_skew`、`incomplete_heartbeat` | 核对原进程、系统时间、弹窗和未决任务。健康实例仍可枚举。失联不能证明窗口空闲。 |
+| `identity_mismatch`、`duplicate_instances`、`target_changed` | 停止输入，核实原进程、加载脚本与原生标签。不要删除 owner 记录或用同名窗口替代。 |
+| `parameter_out_of_range` | 按 `field`、`requested`、`maximum`、`unit` 调整本次参数。短 `wait_ms` 配合原操作 ID 轮询，不能延长 `timeout_ms`。 |
+| `operation_not_found` 或 `command_not_found` | 查 `expiry_reason` 与原进程，核对留存上限。缺少回执不能证明未发送。 |
+| `incomplete_write` | 输入帧可能不完整，核对原任务后由操作者决定关闭与重新建立连接。不要继续输入、发中断或自动确认空闲。 |
+
+升级使用 [安装指南](installation.md#upgrade) 的对应入口，普通升级不使用 `init --force`。
 
 **Mac无法加载引擎**：先按当前SecureCRT自己的错误提示和系统要求确认支持版本/架构，再安装官方运行时并完全重启SecureCRT。已有能加载的引擎直接复用，不安装pip包、不改全局PATH、不叠加多套Python。在线doctor中的实际Python才是证据，项目不设置额外版本上限。[厂商加载说明](https://www.vandyke.com/support/tips/how-to-use-python-scripting-securecrt-on-macos.html)
 

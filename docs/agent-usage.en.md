@@ -6,6 +6,8 @@ Use public MCP tools named `connector_*`; old `securecrt_*` and `run_command` to
 
 ## Discover and bind before input
 
+In v0.7.0, call `connector_doctor` with `{}` to distinguish the running process, loaded scripts, installed digests and heartbeat. Discovery, heartbeat and screen reads never issue identity commands. The public `connector_open` rejects `observe`. After a jump, user switch or reconnect, titles, proxy endpoints and familiar prompts cannot establish identity. See [strict verification, parallel inspections and timeout recovery](operations.en.md).
+
 `connector_list` discovers actual targets without authorizing execution. Verify backend, title and the **explicitly authorized test target**. Use the native UI or an observation attachment to inspect the original terminal when idle state is not yet established. Never infer idle from a title or assume every connected tab is a test environment.
 
 Desktop discovery returns `handle_kind=discovery` and `requires_open=true`. Pass `target` to `connector_open`. The legacy list fields `id` and `session_id` remain discovery aliases. Execution and batches need the `session_id` returned with `handle_kind=attachment`. A discovery target passed directly to execution returns `attachment_required` before dispatch.
@@ -96,9 +98,26 @@ This explicit Windows option requests native logging on the same authenticated s
 
 The private IPC instance directory temporarily stores command echo and output, with a 16 MiB read bound per capture. Do not opt in for commands containing secrets. Normal completion, timeout and watchdog close logging and restore script log-path preferences/screen settings; Rust drains the final flush and deletes its own file. OS/terminal termination or a host skipping script cleanup can leave files or logging state; verify the original test terminal is idle and inspect logging before reloading. Session configuration is never saved and existing user logs are neither read nor stopped. Xshell reports the last actual log filename, which can still identify this capture after closing; that metadata differs from script path preferences and persistent configuration. The bridge never restarts a user logger to restore the reported filename. Invalid encoding is replaced and explicitly reported as possibly incomplete. Xshell logging preserves configured formatting: timestamps or other prefixes that change marker lines can prevent completion. It requires the terminal's UTF-8 mode and never changes logging options. Screen fallback reports uncertainty when its anchor rolls out of scrollback; it does not clear history or retry.
 
-The optional [script transport helper](../clients/script_transport.js) uses an already-owned attachment: UTF-8/LF, bounded chunks, a private 0600 staging file, SHA-256 verification and same-directory atomic replacement, with a 1 MiB limit. The caller explicitly selects the destination and authorizes overwriting it. Upload is distinct from execution. Do not upload secrets; retain default `include_command_text=false`. Base64 chunks still echo in the terminal, so this is not hidden transfer. Uncertainty stops all further writes, including cleanup; inspect the returned staging_path without automatically uploading again.
+Use `connector_exec_script` for restricted scripts. File exchange requires an explicitly authorized OpenSSH `exec` connection, a POSIX shell, Python 3 and a pre-created private directory. See [formats, limits, permissions and integrity checks](operations.en.md). Keep `include_command_text=false` and never transmit credentials.
 
-The target shell needs `base64` and either `sha256sum` or `shasum -a 256`. Permission commands support GNU/Linux and macOS. Checksums read file contents through stdin, avoiding escaped-filename output differences.
+**JS migration**. The first argument to the [upload helper](../clients/script_transport.js) is now an MCP client with `tool(name, params)`. Call it in an async function. It invokes `connector_upload` once and expects the unwrapped structured receipt from `tool`. The old `execute(command)` callback and `chunk_bytes` option are rejected.
+
+```js
+const { uploadScript } = require("./clients/script_transport");
+const receipt = await uploadScript(
+  client, "uname -s\r\n", "/approved/.securecrt-mcp-transfer/inspect.sh",
+  {
+    session_id: "openssh/BOUND_SESSION",
+    expected_destination: "APPROVED_ALIAS",
+    operation_id: "upload-001",
+    confirmed_transfer: true,
+    overwrite: false,
+    timeout_ms: 10000
+  }
+);
+```
+
+`receipt.uploaded=true` confirms only a verified upload. Execution requires separate authorization. After uncertainty, query the original operation ID and inspect the selected directory and `staging_name` privately. Never send a second upload or cleanup command automatically.
 
 Redirect the entire background launch, for example:
 

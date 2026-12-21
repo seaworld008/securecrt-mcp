@@ -1,9 +1,10 @@
 # 支持矩阵与证据边界
 
-当前安装见[一键安装](installation.md)，验收命令见[桌面测试用例](desktop-test-cases.md)。Windows 仅支持自包含 JScript，Mac只保留单个标准库Python原生层。没有额外Python最高版本限制；以SecureCRT实际加载和API能力为准。
+当前安装见[一键安装](installation.md)，验收命令见[桌面测试用例](desktop-test-cases.md)。Windows 使用安装生成的 JScript，单文件形式可离线导出。Mac 使用仅依赖标准库的 Python 原生层，以 SecureCRT 实际加载和 API 能力为准。
 
 | 平台 / 客户端 | 实际运行层 | 真机证据 |
 | --- | --- | --- |
+| Windows x64 / SecureCRT 9.6.0 | 0.7.0 本机构建，JScript | [专用配置、真实窗口与回环](acceptance/operations-2026-12-21.md)。物理 SSH、Xshell 与 Mac 桌面未作本次实测。 |
 | Windows 11 ARM64 / SecureCRT 9.6.2 x64 | JScript，共用Windows核心 | [2026-10-08 四Tab矩阵](acceptance/windows-native-matrix-2026-10-08.json)，两个SecureCRT Tab；[原生UI](acceptance/windows-native-ui-2026-10-08.json) |
 | Windows 11 ARM64 / Xshell 8.0.0.26 x86 | JScript，共用Windows核心 | 同一历史矩阵的两个Xshell Tab；只认证回执中的源码/二进制 |
 | macOS 27.0.1 / ARM64 / SecureCRT 9.5.2 build3325 | 实际Python 3.11.17 | [2026-10-14 双Tab矩阵及原生UI](acceptance/mac-native-matrix-2026-10-14.md)；精确源码摘要改变后需重新加载与验证 |
