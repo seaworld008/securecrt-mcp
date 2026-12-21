@@ -60,7 +60,7 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             binary: securecrt-mcp
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: securecrt-mcp
     runs-on: ${{ matrix.os }}
@@ -88,16 +88,22 @@ jobs:
       - name: Build the debug binary required by compiled integration tests
         run: cargo build --locked
       - run: node scripts/validate_repository.js
-      - run: cargo build --locked --release --target-dir target-latest-test
-      - name: MCP and readiness gates on the native runner architecture
+      - name: Build once for the matching native architecture
         shell: bash
         run: |
-          binary=target-latest-test/release/securecrt-mcp
-          if [ "${{ runner.os }}" = Windows ]; then binary="$binary.exe"; fi
+          rustc -vV | tr -d '\r' | grep -Fx "host: ${{ matrix.target }}"
+          cargo build --locked --release --target ${{ matrix.target }}
+      - name: Test and package the same executable
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          digest() { node -p 'require("./tests/node_harness").hash(process.argv[1])' "$binary"; }
+          before=$(digest)
           node tests/run_node_tests.js "$binary"
           if [ "${{ runner.os }}" = macOS ]; then node tests/mac_adapter_contract.js "$binary"; fi
-      - run: cargo build --locked --release --target ${{ matrix.target }}
-      - run: node scripts/package_release.js target/${{ matrix.target }}/release/${{ matrix.binary }} ${{ matrix.target }}
+          test "$(digest)" = "$before"
+          node tests/package_smoke.js "$binary" "${{ matrix.target }}"
+          echo "$before  ${{ matrix.binary }}"
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}

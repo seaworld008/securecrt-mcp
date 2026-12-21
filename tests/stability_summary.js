@@ -102,7 +102,8 @@ function summarize(report) {
     completed_24h:clean && !wsh && requested>=86400 && elapsed>=86400,
     max_sample_gap_seconds:+maxGap.toFixed(3),sampling_coverage:coverage,
     samples:rows.length,requests:ui?null:count(report.requests),sends:observed,
-    ...(wsh?{probes:count(report.probes),stopped:count(report.stopped),profiled:Array.isArray(report.profile)}:{}),
+    ...(wsh?{probes:count(report.probes),stopped:count(report.stopped),profiled:Array.isArray(report.profile),
+      serial:report.serial===true}:{}),
     ...diagnostics,observed_gaps:gaps,recovered,queues_clear_at_samples:quiet,
     queues_and_temp_clear_at_samples:quiet && noTemporary,temporary_clear_at_end:temporaryCleared,
     latency_ms:latency,totals,...components};

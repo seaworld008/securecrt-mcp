@@ -91,6 +91,7 @@ node tests/securecrt_loopback_lab.js $bin --executable $exe --executable-sha256 
 pwsh -NoProfile -File tests/securecrt_fresh_profile.ps1 -Binary $bin -Executable $exe -ExecutableSha256 $sha -ReportFile target/evidence/fresh.json -ConfirmedIsolated
 node tests/windows_upgrade_lab.js $bin --previous "VERIFIED_PREVIOUS_BINARY" --previous-sha256 "PREVIOUS_SHA256" --output target/evidence/upgrade.json
 node tests/windows_host_load.js $bin --confirmed-isolated true --rounds 625 --output target/evidence/wsh-load.json
+node tests/windows_host_load.js $bin --confirmed-isolated true --rounds 50 --serial true --output target/evidence/wsh-serial.json
 node tests/stability_summary.js target/evidence/wsh-load.json
 ```
 

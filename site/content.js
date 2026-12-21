@@ -8,7 +8,7 @@ const zh = {
   skip:"跳到正文", navLabel:"主导航", nav:["功能","交互演示","下载安装","文档"], release:"新版发布",
   hero:["让 AI 接入","已登录的终端"],
   intro:"让 Codex、Claude 在你选定的 SecureCRT 或 Xshell 标签中工作，沿用已有 SSH 登录、跳板机和多因素认证。",
-  download:"免费下载", try:"体验演示", license:"MIT 开源", local:"本机运行",
+  download:"免费下载", try:"体验演示", license:"MIT 开源",
   alt:"一台显示绿色命令提示符、带有 MCP 铭牌的复古终端",
   featureHeading:"核心功能",
   features:[
@@ -48,12 +48,12 @@ const zh = {
       "先用 <code>./securecrt-mcp doctor --backend openssh</code> 检查本机客户端。获准后再指定目标发起连接。"
     ]},
   ],
-  guide:"完整安装说明", sums:"校验文件", all:"全部版本", zip:"下载", checksum:"复制 SHA-256",
+  guide:"完整安装说明", sums:"校验文件", all:"全部版本", zip:"下载",
   agent:"想让 AI 帮你安装？", agentBody:"把这段提示词交给有本机操作权限的助手，安装前先检查范围。", copy:"复制提示词", copied:"已复制", denied:"复制不可用，请手动选择并复制。",preview:"查看安装提示词",
   faq:"常见问题", questions:[
     ["需要把密码或私钥交给 AI 吗？","桌面后端沿用已有登录。由你完成密码、MFA 和主机密钥确认。OpenSSH 使用系统客户端另建连接。工具返回的屏幕和输出可能进入 AI 客户端或模型服务，请按数据授权范围使用。"],
     ["可以批量巡检、传文件或执行脚本吗？","同一目标可顺序执行最多 20 条命令。多目标模式只允许对已分别核验的 SecureCRT 标签使用固定的只读模板，最多选 8 个，并发上限为 4。脚本接口只接受受限的 Shell 或 Python 语法。文件收发仅限显式选择的 OpenSSH exec 连接和私有目录，上传不会自动执行。"],
-    ["支持哪些组合？","Windows 支持 SecureCRT 和 Xshell，macOS 使用 SecureCRT 原生 Python 适配器。三种系统均可显式使用 OpenSSH。Xshell 只能枚举当前或可核验的具名会话。客户端的工具白名单可能限制可见功能。"],
+    ["支持哪些组合？","桌面桥接需要你已安装并获许可的终端。Windows 支持 SecureCRT 和 Xshell，macOS 使用 SecureCRT 原生 Python 适配器。三种系统均可显式使用 OpenSSH。Xshell 只能枚举当前或可核验的具名会话。客户端的工具白名单可能限制可见功能。"],
     ["如何判断跳板后实际连到哪台机器？","在 SecureCRT 的 POSIX 会话中，确认标签空闲后单独授权身份探测。核对主机、用户和环境，再使用一次性核验。提示符和命令输出可能伪造，采样之间也可能重连。严格核验不能替代 SSH 主机密钥验证。"],
     ["升级后为什么还看到旧脚本？","安装不会中断原来的进程。先在原连接核对任务和未决结果。确认空闲后逐个正常停桥，加载新入口并重载 MCP 客户端。管理员窗口由你在同一权限下操作，随后重新发现和绑定。"],
   ],
@@ -67,7 +67,7 @@ const en = {
   skip:"Skip to content",navLabel:"Main navigation",nav:["Features","Demo","Download","Docs"],release:"What's new",
   hero:["Bring AI to your","open SSH tabs"],
   intro:"Give Codex or Claude access to the SecureCRT or Xshell tab you select. Keep your existing SSH login, jump host and MFA flow.",
-  download:"Download",try:"Try the demo",license:"MIT license",local:"Runs locally",
+  download:"Download",try:"Try the demo",license:"MIT license",
   alt:"Illustration of a vintage computer with an MCP badge and a green terminal prompt",
   featureHeading:"Key features",
   features:[
@@ -106,12 +106,12 @@ const en = {
       "Run <code>./securecrt-mcp doctor --backend openssh</code> to check the local client. Request approval before connecting to the chosen destination."
     ]},
   ],
-  guide:"Installation guide",sums:"Checksums",all:"All releases",zip:"Download",checksum:"Copy SHA-256",
+  guide:"Installation guide",sums:"Checksums",all:"All releases",zip:"Download",
   agent:"Prefer an AI-assisted setup?",agentBody:"Review the prompt, then share it with an assistant that can use local tools.",copy:"Copy prompt",copied:"Copied",denied:"Copy unavailable. Select and copy the text manually.",preview:"Review setup prompt",
   faq:"Common questions",questions:[
     ["Do I need to share passwords or private keys?","Desktop bridges reuse your login. Handle passwords, MFA and host key prompts yourself. OpenSSH opens a new connection through your system client. Screens and outputs returned by tools may reach your AI client or model provider. Keep them within the approved scope."],
     ["Can I run a batch or transfer a script?","Run up to 20 sequential commands on one target. Multi-target checks use fixed read-only templates on up to eight individually verified SecureCRT tabs, with at most four in parallel. Inline scripts use restricted shell or Python syntax. Text transfers require an explicitly selected OpenSSH exec connection and private directory. Uploading never executes a file."],
-    ["Which combinations are supported?","Use SecureCRT or Xshell on Windows and the native SecureCRT Python adapter on macOS. OpenSSH is an explicit option on all three systems. Xshell exposes its current session and verifiable named sessions. A client allowlist may limit the tools available."],
+    ["Which combinations are supported?","Desktop bridges require your own licensed terminal. Use SecureCRT or Xshell on Windows and the native SecureCRT Python adapter on macOS. OpenSSH is an explicit option on all three systems. Xshell exposes its current session and verifiable named sessions. A client allowlist may limit the tools available."],
     ["How do I check the host after a jump?","On an idle POSIX tab in SecureCRT, explicitly authorize a host, user and environment check. Use the resulting proof once. Prompts and shell output can be forged, and a reconnect between samples can go unnoticed. Keep SSH host key checks enabled."],
     ["Why does an old script still appear after upgrading?","Installation leaves existing processes running. Review pending work in the original client. When idle, stop old bridges one by one, load the new entries and reload the client. Handle elevated windows at their original privilege level, then rediscover and rebind."],
   ],

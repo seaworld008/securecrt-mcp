@@ -25,6 +25,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.12"
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --all-targets --all-features
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -37,6 +41,11 @@ jobs:
           if [ "${{ runner.os }}" = Windows ]; then binary="$binary.exe"; fi
           node tests/run_node_tests.js "$binary"
           node tests/performance_smoke.js "$binary" --output performance-ci.json
+      - name: Check the Mac adapter on Apple silicon
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          node tests/mac_adapter_contract.js target/debug/securecrt-mcp
       - run: node scripts/validate_repository.js
       - name: Check the bilingual Pages build and release links
         if: runner.os == 'Linux'
@@ -57,7 +66,7 @@ jobs:
           if-no-files-found: ignore
   mac-adapter:
     name: Mac native SDK contract
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -70,5 +79,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo build --locked
-      - name: Node controller of actual Mac-only Python SDK adapter and native redraw contracts
-        run: node tests/mac_adapter_contract.js target/debug/securecrt-mcp
+      - name: Check the same native adapter and redraw contracts on Intel macOS
+        run: |
+          test "$(uname -m)" = x86_64
+          node tests/mac_adapter_contract.js target/debug/securecrt-mcp

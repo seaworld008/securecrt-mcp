@@ -44,7 +44,7 @@ nav a{gap:.23rem;color:#2c413a}
 nav .icon{width:.9rem}
 .actions{gap:1.55rem}
 .locale,.source{gap:.42rem;white-space:nowrap}
-.source{border:1px solid #92a199;padding:.45rem 1rem;border-radius:8px}
+.source{border:1px solid #6c8076;padding:.45rem 1rem;border-radius:8px}
 .source:hover,.secondary:hover{background:#eef3ea;border-color:var(--ink)}
 .locale .icon{width:1.08rem}
 .source .icon{width:1.32rem;height:1.32rem}
@@ -64,11 +64,11 @@ h1 i{display:inline-block;width:.42em;height:.12em;margin-left:.1em;background:v
 .button{display:inline-flex;gap:.6em;align-items:center;justify-content:center;min-height:3.25rem;font-size:1.05rem;font-weight:650;padding:.8rem 1.55rem;border:1.5px solid;border-radius:9px;line-height:1.25;transition:transform .18s,box-shadow .2s,background .2s}
 .primary{background:var(--green);color:white;border-color:var(--green);box-shadow:0 3px 0 #013f2c}
 .primary:hover{background:#005335;color:white;border-color:#005335;transform:translateY(-2px);box-shadow:0 5px 0 #013f2c}
-.secondary{border-color:#83978e;background:transparent}
+.secondary{border-color:#6c8076;background:transparent}
 .button:active{transform:translateY(2px);box-shadow:none}
 .button:disabled{cursor:default;color:var(--green)}
 .platform-note{display:flex;align-items:center;flex-wrap:wrap;gap:.54rem;color:#52665c;font-size:.9rem;line-height:1.35}
-.platform-note em{color:#607b6e;font-style:normal}
+.platform-note em{color:#476b5b;font-style:normal}
 .platform-note span{border-left:1px solid #9fafa5;padding-left:1rem;margin-left:.45rem}
 .illustration{position:relative;isolation:isolate;width:103%;margin:-2.5% -3% -2.5% 0}
 .illustration img{display:block;width:100%;height:auto}

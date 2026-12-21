@@ -91,9 +91,10 @@ async function run(o) {
   assert(process.platform==="win32" && o.confirmed_isolated==="true");
   const rounds=Number(o.rounds||625);
   assert(Number.isInteger(rounds) && rounds>=1 && rounds<=1000);
+  assert(o.serial===undefined || o.serial==="true" || o.serial==="false");
   const binary=path.resolve(o._[0]),out=path.resolve(o.output);
   const report={scope:"four WSH hosts, installed JScript and two MCP clients, synthetic SDKs, no SSH",
-    profile:o.profile==="true"?[]:null,
+    profile:o.profile==="true"?[]:null,serial:o.serial==="true",
     binary_sha256:hash(binary),state:"starting",started:new Date().toISOString(),rounds,
     requests:0,sends:0,probes:0,failures:0,duplicates:0,misroutes:0,stopped:0,samples:[]};
   fs.writeFileSync(out,JSON.stringify(report),{flag:"wx"});
@@ -193,11 +194,11 @@ async function run(o) {
     began=performance.now();
     await sample(0);
     for(let n=1;n<=rounds;n++) {
-      const work=clients.map(async (_,i)=>{
+      const work=clients.map((_,i)=>async()=>{
         const list=await call(i,"list","connector_list");
         for(const h of hosts)assert(list[h.backend].some(r=>r.target===h.target));
       });
-      for(const h of hosts)work.push((async()=>{
+      for(const h of hosts)work.push(async()=>{
         const i=(n+h.i)%2,session_id=h.bindings[i];
         const hb=await call(i,h.backend+"_reuse","connector_heartbeat",{session_id});
         assert.equal(hb.session,h.target);
@@ -213,8 +214,12 @@ async function run(o) {
         assert.equal(prior.command_id,r.command_id);
         const status=await call(i,"status","connector_get_status",{operation_id,backend:h.backend});
         assert.equal(status.command_id,r.command_id);
-      })());
-      await settled(work);
+      });
+      // Keep all four hosts and both clients alive in the serial control.
+      // Only the overlap between independent client actions changes.
+      if(report.serial) {
+        for(const action of work)await action();
+      } else await settled(work.map(action=>action()));
       if(n%125===0||n===rounds)await sample(n);
     }
     report.elapsed_seconds=+((performance.now()-began)/1000).toFixed(3);
